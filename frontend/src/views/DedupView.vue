@@ -30,6 +30,7 @@ const isAdmin = computed(() => !authState.authEnabled || authState.authenticated
 const mode = ref<'exact' | 'variant' | 'lineart' | 'custom'>('variant')
 const minSimilarity = ref(0.82)
 const ignoreSameFolder = ref(false)
+const maxGroups = ref(1000)
 const dirPrefix = ref('')
 const excludeDirs = ref<string[]>([])
 const includeTagsInput = ref('')
@@ -79,6 +80,66 @@ const targetDir = ref('')
 const targetIncludeSubdirs = ref(true)
 
 const statusMsg = ref('')
+const DEDUP_CACHE_KEY = 'amt_dedup_cache_v1'
+
+function saveDedupCache() {
+  try {
+    const payload = {
+      ts: Date.now(),
+      mode: mode.value,
+      minSimilarity: minSimilarity.value,
+      ignoreSameFolder: ignoreSameFolder.value,
+      maxGroups: maxGroups.value,
+      dirPrefix: dirPrefix.value,
+      excludeDirs: excludeDirs.value,
+      includeTagsInput: includeTagsInput.value,
+      excludeTagsInput: excludeTagsInput.value,
+      ratingFilter: ratingFilter.value,
+      excludeAi: excludeAi.value,
+      maxAiScore: maxAiScore.value,
+      groups: groups.value,
+      totalFiles: totalFiles.value,
+      totalBytes: totalBytes.value,
+      markedIds: Array.from(markedIds.value),
+    }
+    localStorage.setItem(DEDUP_CACHE_KEY, JSON.stringify(payload))
+  } catch {
+    // Quota exceeded on very large result sets — safely ignore
+  }
+}
+
+function loadDedupCache(): boolean {
+  try {
+    const raw = localStorage.getItem(DEDUP_CACHE_KEY)
+    if (!raw) return false
+    const data = JSON.parse(raw)
+    if (!data || !Array.isArray(data.groups)) return false
+    if (data.mode) mode.value = data.mode
+    if (typeof data.minSimilarity === 'number') minSimilarity.value = data.minSimilarity
+    if (typeof data.ignoreSameFolder === 'boolean') ignoreSameFolder.value = data.ignoreSameFolder
+    if (typeof data.maxGroups === 'number') maxGroups.value = data.maxGroups
+    if (typeof data.dirPrefix === 'string') dirPrefix.value = data.dirPrefix
+    if (Array.isArray(data.excludeDirs)) excludeDirs.value = data.excludeDirs
+    if (typeof data.includeTagsInput === 'string') includeTagsInput.value = data.includeTagsInput
+    if (typeof data.excludeTagsInput === 'string') excludeTagsInput.value = data.excludeTagsInput
+    if (typeof data.ratingFilter === 'string') ratingFilter.value = data.ratingFilter
+    if (typeof data.excludeAi === 'boolean') excludeAi.value = data.excludeAi
+    if (typeof data.maxAiScore === 'number') maxAiScore.value = data.maxAiScore
+    groups.value = data.groups
+    totalFiles.value = data.totalFiles || 0
+    totalBytes.value = data.totalBytes || 0
+    markedIds.value = new Set(Array.isArray(data.markedIds) ? data.markedIds : [])
+    if (data.ts) {
+      const t = new Date(data.ts)
+      const hh = String(t.getHours()).padStart(2, '0')
+      const mm = String(t.getMinutes()).padStart(2, '0')
+      statusMsg.value = `已从本地缓存恢复上次查重结果（${hh}:${mm}，共 ${groups.value.length} 组）；点「查找相似组」可重新扫描`
+    }
+    return true
+  } catch {
+    return false
+  }
+}
 
 const allLocationIds = computed(() => groups.value.flatMap((g) => g.items.map((i) => i.location_id)))
 
@@ -116,12 +177,16 @@ async function runQuery() {
       ratings: ratingFilter.value ? ratingFilter.value.split(',') : [],
       include_ai: !excludeAi.value,
       max_ai_score: excludeAi.value ? maxAiScore.value : 1.0,
-      max_groups: 200,
+      max_groups: maxGroups.value,
     })
     groups.value = res.groups || []
     totalFiles.value = res.total_files || 0
     totalBytes.value = res.total_bytes || 0
     markedIds.value = new Set()
+    if (groups.value.length >= maxGroups.value) {
+      statusMsg.value = `已达当前上限（${maxGroups.value} 组），实际可能还有更多相似组，可在上方调大「最多显示组数」`
+    }
+    saveDedupCache()
   } finally {
     loading.value = false
   }
@@ -132,6 +197,7 @@ function toggleMark(locationId: number) {
   if (s.has(locationId)) s.delete(locationId)
   else s.add(locationId)
   markedIds.value = s
+  saveDedupCache()
 }
 
 function openCompare(gIdx: number, iIdx: number) {
@@ -254,7 +320,9 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onMounted(() => {
-  runQuery()
+  if (!loadDedupCache()) {
+    runQuery()
+  }
 })
 onActivated(() => window.addEventListener('keydown', onKeydown))
 onDeactivated(() => window.removeEventListener('keydown', onKeydown))
@@ -299,6 +367,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <input v-model="ignoreSameFolder" type="checkbox" class="accent-indigo-500" />
           忽略同目录重复
         </label>
+
+        <select v-model.number="maxGroups" class="input text-xs py-1" title="最多返回多少组相似文件">
+          <option :value="200">最多 200 组</option>
+          <option :value="500">最多 500 组</option>
+          <option :value="1000">最多 1000 组</option>
+          <option :value="2000">最多 2000 组</option>
+          <option :value="5000">最多 5000 组</option>
+        </select>
 
         <button class="btn-primary text-xs py-1" :disabled="loading" @click="runQuery">
           <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" /> 查找相似组

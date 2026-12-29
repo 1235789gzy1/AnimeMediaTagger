@@ -33,14 +33,16 @@ const pickerField = ref<'cache_dir' | 'models_dir' | 'meme_dir' | null>(null)
 const msg = ref('')
 
 async function loadAll() {
-  const [s, a, st] = await Promise.all([
+  // Load settings & aliases first so page renders immediately; load storage stats independently
+  api.getStorageStats().then((st) => {
+    storageStats.value = st
+  }).catch(() => {})
+  const [s, a] = await Promise.all([
     api.getSettings(),
     api.listTagAliases(aliasQuery.value),
-    api.getStorageStats(),
   ])
   cfg.value = { ...cfg.value, ...(s.values || {}) }
   aliases.value = a.aliases || []
-  storageStats.value = st
 }
 
 async function purgeVolume(v: any, immediate: boolean) {

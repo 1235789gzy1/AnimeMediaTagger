@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -106,8 +108,41 @@ def get_meme_frontend_config(db: Session = Depends(get_db)):
     return {"meme_dirs": [r.path for r in meme_roots], "ocr_roots": ocr_roots}
 
 
+_THUMB_STATS_CACHE: dict[str, tuple[float, int, int]] = {}
+
+
+def _scan_thumb_dir_fast(thumb_dir: Path, force: bool = False) -> tuple[int, int]:
+    """Fast os.scandir() walk with 60s TTL cache so Settings page opens instantaneously."""
+    key = str(thumb_dir)
+    now = time.monotonic()
+    cached = _THUMB_STATS_CACHE.get(key)
+    if not force and cached and (now - cached[0]) < 60.0:
+        return cached[1], cached[2]
+    count = 0
+    total_bytes = 0
+    if thumb_dir.is_dir():
+        stack = [key]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.name.endswith(".webp"):
+                                count += 1
+                                total_bytes += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    _THUMB_STATS_CACHE[key] = (now, count, total_bytes)
+    return count, total_bytes
+
+
 @router.get("/storage-stats")
-def get_storage_stats(db: Session = Depends(get_db)):
+def get_storage_stats(refresh: bool = False, db: Session = Depends(get_db)):
     """Inspect Tag / Vector / Thumbnail cache footprint and per-volume breakdown for cleanup."""
     refresh_volume_online_status(db)
     total_contents = db.query(func.count(MediaContent.content_hash)).scalar() or 0
@@ -118,15 +153,7 @@ def get_storage_stats(db: Session = Depends(get_db)):
 
     cache_dir = Path(get_setting(db, "cache_dir"))
     thumb_dir = cache_dir / "thumbs"
-    thumb_count = 0
-    thumb_bytes = 0
-    if thumb_dir.is_dir():
-        for fp in thumb_dir.rglob("*.webp"):
-            try:
-                thumb_count += 1
-                thumb_bytes += fp.stat().st_size
-            except OSError:
-                continue
+    thumb_count, thumb_bytes = _scan_thumb_dir_fast(thumb_dir, force=refresh)
 
     vols = db.query(Volume).order_by(Volume.is_online.desc(), Volume.id.asc()).all()
     vol_list = []

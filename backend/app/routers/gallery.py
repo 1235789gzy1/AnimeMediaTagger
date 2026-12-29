@@ -124,16 +124,26 @@ def search_gallery(
     dir_prefixes: str = Query("", description="Optional newline or || separated directory prefixes (OR)"),
     rating: str = Query("", description="Comma-separated ratings: general,sensitive,questionable,explicit"),
     media_type: str = Query("", description="image | gif | video"),
+    ext: str = Query("", description="Comma-separated file extensions, e.g. png,jpg,mp4"),
+    orientation: str = Query("", description="portrait | landscape | square"),
     exclude_ai: bool = Query(False),
-    max_ai_score: float = Query(0.85),
+    min_ai_score: float = Query(0.0, ge=0.0, le=1.0),
+    max_ai_score: float = Query(1.0, ge=0.0, le=1.0),
     only_ai: bool = Query(False),
     exclude_real_photo: bool = Query(False),
     exclude_untagged: bool = Query(False),
+    only_manual_tagged: bool = Query(False),
     only_with_ocr: bool = Query(False),
-    min_width: int = Query(0),
-    min_height: int = Query(0),
+    min_width: int = Query(0, ge=0),
+    max_width: int = Query(0, ge=0),
+    min_height: int = Query(0, ge=0),
+    max_height: int = Query(0, ge=0),
+    min_size_mb: float = Query(0.0, ge=0.0),
+    max_size_mb: float = Query(0.0, ge=0.0),
+    min_duration: float = Query(0.0, ge=0.0),
+    max_duration: float = Query(0.0, ge=0.0),
     include_offline: bool = Query(False),
-    sort: str = Query("mtime_desc", description="mtime_desc | mtime_asc | size_desc | res_desc | ai_desc"),
+    sort: str = Query("mtime_desc", description="mtime|res|size|duration|ai|nsfw|name + _desc|_asc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(48, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -189,19 +199,55 @@ def search_gallery(
             query = query.filter(MediaContent.rating.in_(ratings))
     if media_type:
         query = query.filter(MediaContent.media_type == media_type)
+    if ext:
+        exts = [e.strip().lower().lstrip(".") for e in ext.split(",") if e.strip()]
+        if exts:
+            query = query.filter(FileLocation.ext.in_(exts))
+    if orientation == "portrait":
+        query = query.filter(MediaContent.height > MediaContent.width)
+    elif orientation == "landscape":
+        query = query.filter(MediaContent.width > MediaContent.height)
+    elif orientation == "square":
+        query = query.filter(MediaContent.width > 0, MediaContent.width == MediaContent.height)
     if only_ai:
-        query = query.filter(MediaContent.ai_score >= max_ai_score)
+        query = query.filter(MediaContent.ai_score >= max(min_ai_score, 0.75))
     elif exclude_ai:
         query = query.filter(MediaContent.ai_score < max_ai_score)
+    else:
+        if min_ai_score > 0.0:
+            query = query.filter(MediaContent.ai_score >= min_ai_score)
+        if max_ai_score < 1.0:
+            query = query.filter(MediaContent.ai_score <= max_ai_score)
     if exclude_real_photo:
         real_tags = ["photo_(medium)", "photorealistic", "cosplay"]
         query = query.filter(not_(_tag_exists_clause(real_tags)))
     if exclude_untagged:
         query = query.filter(MediaContent.status == "done")
+    if only_manual_tagged:
+        query = query.filter(
+            exists().where(
+                and_(
+                    MediaTag.content_hash == MediaContent.content_hash,
+                    MediaTag.source_type == "manual_add",
+                )
+            )
+        )
     if min_width > 0:
         query = query.filter(MediaContent.width >= min_width)
+    if max_width > 0:
+        query = query.filter(MediaContent.width <= max_width)
     if min_height > 0:
         query = query.filter(MediaContent.height >= min_height)
+    if max_height > 0:
+        query = query.filter(MediaContent.height <= max_height)
+    if min_size_mb > 0:
+        query = query.filter(FileLocation.file_size >= int(min_size_mb * 1024 * 1024))
+    if max_size_mb > 0:
+        query = query.filter(FileLocation.file_size <= int(max_size_mb * 1024 * 1024))
+    if min_duration > 0:
+        query = query.filter(MediaContent.duration_sec >= min_duration)
+    if max_duration > 0:
+        query = query.filter(MediaContent.duration_sec <= max_duration)
 
     # Parse tag query: space=AND, -token=NOT, a|b=OR, supports Chinese alias resolution!
     if q.strip():
@@ -228,16 +274,23 @@ def search_gallery(
 
     total = query.count()
 
-    if sort == "mtime_asc":
-        query = query.order_by(FileLocation.mtime.asc())
-    elif sort == "size_desc":
-        query = query.order_by(FileLocation.file_size.desc())
-    elif sort == "res_desc":
-        query = query.order_by((MediaContent.width * MediaContent.height).desc())
-    elif sort == "ai_desc":
-        query = query.order_by(MediaContent.ai_score.desc())
-    else:
-        query = query.order_by(FileLocation.mtime.desc())
+    sort_map = {
+        "mtime_desc": FileLocation.mtime.desc(),
+        "mtime_asc": FileLocation.mtime.asc(),
+        "size_desc": FileLocation.file_size.desc(),
+        "size_asc": FileLocation.file_size.asc(),
+        "res_desc": (MediaContent.width * MediaContent.height).desc(),
+        "res_asc": (MediaContent.width * MediaContent.height).asc(),
+        "duration_desc": MediaContent.duration_sec.desc(),
+        "duration_asc": MediaContent.duration_sec.asc(),
+        "ai_desc": MediaContent.ai_score.desc(),
+        "ai_asc": MediaContent.ai_score.asc(),
+        "nsfw_desc": MediaContent.nsfw_score.desc(),
+        "nsfw_asc": MediaContent.nsfw_score.asc(),
+        "name_asc": FileLocation.filename.asc(),
+        "name_desc": FileLocation.filename.desc(),
+    }
+    query = query.order_by(sort_map.get(sort, FileLocation.mtime.desc()))
 
     rows = query.offset((page - 1) * page_size).limit(page_size).all()
     protected_roots = get_protected_roots(db)

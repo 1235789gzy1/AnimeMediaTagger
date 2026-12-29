@@ -1,11 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Search, FolderOpen, Sparkles, SlidersHorizontal, Tag, CheckSquare, Film, Image as ImageIcon, Ban } from 'lucide-vue-next'
+import {
+  Search,
+  FolderOpen,
+  Sparkles,
+  SlidersHorizontal,
+  Tag,
+  CheckSquare,
+  Film,
+  Image as ImageIcon,
+  Ban,
+  Filter,
+  ArrowUpDown,
+  RotateCcw,
+} from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { authState } from '@/stores/auth'
 import { formatBytes, type DownloadTemplate, type MediaItem } from '@/types'
 import MediaViewerModal from '@/components/MediaViewerModal.vue'
 import FolderPickerModal from '@/components/FolderPickerModal.vue'
+import DualRangeSlider from '@/components/DualRangeSlider.vue'
 
 const isAdmin = computed(() => !authState.authEnabled || authState.authenticated)
 
@@ -16,10 +30,63 @@ const dirPrefix = ref('')
 const ratingFilter = ref('')
 const mediaType = ref('')
 const excludeAi = ref(false)
-const maxAiScore = ref(0.85)
 const excludeRealPhoto = ref(false)
 const excludeUntagged = ref(false)
-const sortBy = ref('mtime_desc')
+const onlyManualTagged = ref(false)
+
+// Bidirectional Sort (field + asc/desc)
+const sortField = ref<'mtime' | 'res' | 'size' | 'duration' | 'ai' | 'nsfw' | 'name'>('mtime')
+const sortDir = ref<'desc' | 'asc'>('desc')
+
+// Advanced Dual-Range & Attribute Filters
+const showAdvanced = ref(false)
+const orientation = ref('')
+const extFilter = ref('')
+const WIDTH_CAP = 8000
+const HEIGHT_CAP = 8000
+const SIZE_CAP = 500
+const DUR_CAP = 600
+const minWidth = ref(0)
+const maxWidth = ref(WIDTH_CAP)
+const minHeight = ref(0)
+const maxHeight = ref(HEIGHT_CAP)
+const minSizeMb = ref(0)
+const maxSizeMb = ref(SIZE_CAP)
+const minDuration = ref(0)
+const maxDuration = ref(DUR_CAP)
+const minAiPct = ref(0)
+const maxAiPct = ref(100)
+
+const activeAdvancedCount = computed(() => {
+  let c = 0
+  if (minWidth.value > 0 || maxWidth.value < WIDTH_CAP) c++
+  if (minHeight.value > 0 || maxHeight.value < HEIGHT_CAP) c++
+  if (minSizeMb.value > 0 || maxSizeMb.value < SIZE_CAP) c++
+  if (minDuration.value > 0 || maxDuration.value < DUR_CAP) c++
+  if (minAiPct.value > 0 || maxAiPct.value < 100) c++
+  if (orientation.value) c++
+  if (extFilter.value) c++
+  if (onlyManualTagged.value) c++
+  return c
+})
+
+function resetAdvancedFilters() {
+  minWidth.value = 0
+  maxWidth.value = WIDTH_CAP
+  minHeight.value = 0
+  maxHeight.value = HEIGHT_CAP
+  minSizeMb.value = 0
+  maxSizeMb.value = SIZE_CAP
+  minDuration.value = 0
+  maxDuration.value = DUR_CAP
+  minAiPct.value = 0
+  maxAiPct.value = 100
+  orientation.value = ''
+  extFilter.value = ''
+  onlyManualTagged.value = false
+  search(true)
+}
+
 const page = ref(1)
 const pageSize = ref(48)
 const cardWidth = ref(210)
@@ -86,11 +153,23 @@ async function search(resetPage = false) {
       dir_prefix: dirPrefix.value,
       rating: ratingFilter.value,
       media_type: mediaType.value,
+      ext: extFilter.value,
+      orientation: orientation.value,
       exclude_ai: excludeAi.value,
-      max_ai_score: maxAiScore.value,
+      min_ai_score: excludeAi.value ? 0 : minAiPct.value / 100,
+      max_ai_score: excludeAi.value ? 0.85 : maxAiPct.value / 100,
       exclude_real_photo: excludeRealPhoto.value,
       exclude_untagged: excludeUntagged.value,
-      sort: sortBy.value,
+      only_manual_tagged: onlyManualTagged.value,
+      min_width: minWidth.value > 0 ? minWidth.value : undefined,
+      max_width: maxWidth.value < WIDTH_CAP ? maxWidth.value : undefined,
+      min_height: minHeight.value > 0 ? minHeight.value : undefined,
+      max_height: maxHeight.value < HEIGHT_CAP ? maxHeight.value : undefined,
+      min_size_mb: minSizeMb.value > 0 ? minSizeMb.value : undefined,
+      max_size_mb: maxSizeMb.value < SIZE_CAP ? maxSizeMb.value : undefined,
+      min_duration: minDuration.value > 0 ? minDuration.value : undefined,
+      max_duration: maxDuration.value < DUR_CAP ? maxDuration.value : undefined,
+      sort: `${sortField.value}_${sortDir.value}`,
       page: page.value,
       page_size: pageSize.value,
     })
@@ -313,10 +392,6 @@ onMounted(() => {
             <input v-model="excludeAi" type="checkbox" class="accent-purple-500" @change="search(true)" />
             <Sparkles class="h-3.5 w-3.5 text-purple-400" />
             <span>排除 AI 图</span>
-            <template v-if="excludeAi">
-              <input v-model.number="maxAiScore" type="range" min="0.3" max="0.99" step="0.05" class="w-16 accent-purple-500" @change="search(true)" />
-              <span class="font-mono text-purple-300">{{ Math.round(maxAiScore * 100) }}%</span>
-            </template>
           </label>
 
           <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-950 px-2.5 py-1 cursor-pointer">
@@ -328,9 +403,19 @@ onMounted(() => {
             <input v-model="excludeUntagged" type="checkbox" class="accent-emerald-500" @change="search(true)" />
             <span>排除未打标</span>
           </label>
+
+          <button
+            class="btn text-xs py-1"
+            :class="showAdvanced || activeAdvancedCount > 0 ? 'bg-indigo-600/80 text-white' : 'btn-secondary'"
+            @click="showAdvanced = !showAdvanced"
+          >
+            <Filter class="h-3.5 w-3.5" />
+            <span>高级范围筛选</span>
+            <span v-if="activeAdvancedCount > 0" class="rounded-full bg-white/20 px-1.5 text-[10px]">{{ activeAdvancedCount }}</span>
+          </button>
         </div>
 
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-2">
           <button
             v-if="isAdmin"
             class="btn text-xs py-1"
@@ -340,18 +425,126 @@ onMounted(() => {
             <CheckSquare class="h-3.5 w-3.5" /> {{ batchMode ? `批量打标中 (${selectedHashes.size})` : '批量手动打标' }}
           </button>
 
-          <select v-model="sortBy" class="input text-xs py-1" @change="search(true)">
-            <option value="mtime_desc">修改时间：最新优先</option>
-            <option value="mtime_asc">修改时间：最早优先</option>
-            <option value="res_desc">分辨率：最高优先</option>
-            <option value="size_desc">体积：最大优先</option>
-            <option value="ai_desc">AI 评分：最高优先</option>
-          </select>
+          <!-- Bidirectional Sort: Dimension + Asc/Desc Toggle -->
+          <div class="flex items-center gap-1">
+            <select v-model="sortField" class="input text-xs py-1" @change="search(true)">
+              <option value="mtime">按修改时间</option>
+              <option value="res">按分辨率像素</option>
+              <option value="size">按文件体积</option>
+              <option value="duration">按视频时长</option>
+              <option value="ai">按 AI 评分</option>
+              <option value="nsfw">按 NSFW 评分</option>
+              <option value="name">按文件名</option>
+            </select>
+            <button
+              class="btn-secondary py-1 px-2 text-xs whitespace-nowrap"
+              :title="sortDir === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
+              @click="sortDir = sortDir === 'desc' ? 'asc' : 'desc'; search(true)"
+            >
+              <ArrowUpDown class="h-3.5 w-3.5" />
+              {{ sortDir === 'desc' ? '降序' : '升序' }}
+            </button>
+          </div>
 
           <div class="hidden md:flex items-center gap-1.5 text-slate-400">
             <SlidersHorizontal class="h-3.5 w-3.5" />
             <input v-model.number="cardWidth" type="range" min="140" max="340" step="10" class="w-20 accent-indigo-500" />
           </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Advanced Dual-Range Filter Drawer -->
+      <div
+        v-if="showAdvanced"
+        class="rounded-xl border border-indigo-500/30 bg-surface-950/80 p-3.5 space-y-3.5 text-xs"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-slate-400">画面方向：</span>
+            <select v-model="orientation" class="input py-1 text-xs" @change="search(true)">
+              <option value="">全部比例</option>
+              <option value="portrait">竖图 (高 &gt; 宽)</option>
+              <option value="landscape">横图 (宽 &gt; 高)</option>
+              <option value="square">方图 (宽 = 高)</option>
+            </select>
+
+            <span class="text-slate-400 ml-1">文件格式：</span>
+            <select v-model="extFilter" class="input py-1 text-xs" @change="search(true)">
+              <option value="">全部格式</option>
+              <option value="png">PNG</option>
+              <option value="jpg,jpeg">JPG / JPEG</option>
+              <option value="webp">WebP</option>
+              <option value="gif">GIF</option>
+              <option value="mp4">MP4</option>
+              <option value="mkv,webm,mov">MKV / WebM / MOV</option>
+            </select>
+
+            <label class="inline-flex items-center gap-1.5 ml-1 cursor-pointer text-slate-300">
+              <input v-model="onlyManualTagged" type="checkbox" class="accent-emerald-500" @change="search(true)" />
+              只看手动标过的图
+            </label>
+          </div>
+
+          <button class="btn-secondary py-1 text-xs" @click="resetAdvancedFilters">
+            <RotateCcw class="h-3.5 w-3.5" /> 重置范围筛选
+          </button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+          <DualRangeSlider
+            label="宽度范围"
+            :min="0"
+            :max="WIDTH_CAP"
+            :step="100"
+            unit="px"
+            max-unlimited-label="不限"
+            v-model:model-min="minWidth"
+            v-model:model-max="maxWidth"
+            @change="search(true)"
+          />
+          <DualRangeSlider
+            label="高度范围"
+            :min="0"
+            :max="HEIGHT_CAP"
+            :step="100"
+            unit="px"
+            max-unlimited-label="不限"
+            v-model:model-min="minHeight"
+            v-model:model-max="maxHeight"
+            @change="search(true)"
+          />
+          <DualRangeSlider
+            label="文件大小"
+            :min="0"
+            :max="SIZE_CAP"
+            :step="1"
+            unit="MB"
+            max-unlimited-label="不限"
+            v-model:model-min="minSizeMb"
+            v-model:model-max="maxSizeMb"
+            @change="search(true)"
+          />
+          <DualRangeSlider
+            label="视频时长"
+            :min="0"
+            :max="DUR_CAP"
+            :step="5"
+            unit="秒"
+            max-unlimited-label="不限"
+            v-model:model-min="minDuration"
+            v-model:model-max="maxDuration"
+            @change="search(true)"
+          />
+          <DualRangeSlider
+            label="AI 率区间"
+            :min="0"
+            :max="100"
+            :step="5"
+            unit="%"
+            v-model:model-min="minAiPct"
+            v-model:model-max="maxAiPct"
+            @change="excludeAi = false; search(true)"
+          />
         </div>
       </div>
 

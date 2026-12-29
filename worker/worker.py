@@ -115,9 +115,32 @@ def main() -> None:
         "last_model": "",
         "last_batch_sec": 0.0,
     }
+    def _push_local_config_to_master(patch: dict) -> None:
+        """Bidirectional sync: when user edits params in Worker Web UI (:8790), push to NAS Master immediately."""
+        body: dict = {}
+        if "batch_size" in patch:
+            body["max_batch_size"] = max(1, min(64, int(patch["batch_size"])))
+        if "throttle_ms" in patch:
+            body["throttle_ms"] = max(0, min(5000, int(patch["throttle_ms"])))
+        if "paused" in patch:
+            body["paused"] = bool(patch["paused"])
+        if not body:
+            return
+        try:
+            with httpx.Client(timeout=10.0, trust_env=False) as c:
+                c.patch(f"{server}/api/workers/{args.worker_id}/control", json=body)
+        except Exception as exc:
+            print(f"[Worker] 同步参数到主节点失败: {exc}")
+
     if args.web_port > 0:
         try:
-            start_worker_web_server(web_state, state_lock, host="0.0.0.0", port=args.web_port)
+            start_worker_web_server(
+                web_state,
+                state_lock,
+                host="0.0.0.0",
+                port=args.web_port,
+                on_config_change=_push_local_config_to_master,
+            )
         except OSError as exc:
             print(f"[Worker] 监控台端口 {args.web_port} 占用 ({exc})，已跳过 Web 监控台")
 
@@ -244,7 +267,16 @@ def main() -> None:
                         },
                     )
                     if hb.status_code == 200:
-                        control.update(hb.json().get("control") or {})
+                        remote_ctrl = hb.json().get("control") or {}
+                        control.update(remote_ctrl)
+                        # Sync remote NAS Web UI changes back into Worker local Web UI
+                        with state_lock:
+                            if "max_batch_size" in remote_ctrl and remote_ctrl["max_batch_size"]:
+                                web_state["batch_size"] = int(remote_ctrl["max_batch_size"])
+                            if "throttle_ms" in remote_ctrl and remote_ctrl["throttle_ms"] is not None:
+                                web_state["throttle_ms"] = int(remote_ctrl["throttle_ms"])
+                            if "paused" in remote_ctrl:
+                                web_state["paused"] = bool(remote_ctrl["paused"])
                 except Exception as exc:
                     print(f"[Worker] 心跳失败: {exc}")
                 last_hb = now

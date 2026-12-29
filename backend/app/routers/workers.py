@@ -72,6 +72,8 @@ def register_worker(req: WorkerRegisterRequest, db: Session = Depends(get_db)):
         w.hostname = req.hostname
         w.device_type = req.device_type
         w.gpu_name = req.gpu_name
+        w.max_batch_size = req.max_batch_size
+        w.throttle_ms = req.throttle_ms
         w.status = "paused" if w.paused else "online"
         w.last_heartbeat_at = now
     db.commit()

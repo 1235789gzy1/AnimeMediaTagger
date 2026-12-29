@@ -382,7 +382,13 @@ setInterval(poll, 2000);
 """
 
 
-def start_worker_web_server(state: dict[str, Any], lock: threading.Lock, host: str = "0.0.0.0", port: int = 8790) -> ThreadingHTTPServer:
+def start_worker_web_server(
+    state: dict[str, Any],
+    lock: threading.Lock,
+    host: str = "0.0.0.0",
+    port: int = 8790,
+    on_config_change: Any = None,
+) -> ThreadingHTTPServer:
     """Start a lightweight background HTTP dashboard for live GPU monitoring & parameter tuning."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -435,6 +441,11 @@ def start_worker_web_server(state: dict[str, Any], lock: threading.Lock, host: s
                     if "paused" in patch:
                         state["paused"] = bool(patch["paused"])
                     snap = dict(state)
+                if callable(on_config_change):
+                    try:
+                        on_config_change(patch)
+                    except Exception:
+                        pass
                 self._send_json({"ok": True, "worker": snap})
                 return
             self._send_json({"error": "not found"}, 404)

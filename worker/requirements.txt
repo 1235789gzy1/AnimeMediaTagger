@@ -1,0 +1,9 @@
+# Choose ONE onnxruntime backend for your GPU PC:
+# - NVIDIA GPU (CUDA 12): pip install onnxruntime-gpu
+# - Windows AMD/Intel/NVIDIA (zero CUDA setup): pip install onnxruntime-directml
+# - CPU only fallback: pip install onnxruntime
+onnxruntime-directml>=1.19.0
+httpx>=0.27.2
+pillow>=10.4.0
+numpy>=1.26.4
+huggingface-hub>=0.25.0

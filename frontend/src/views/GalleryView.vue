@@ -1,0 +1,560 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { Search, FolderOpen, Sparkles, SlidersHorizontal, Tag, CheckSquare, Film, Image as ImageIcon, Ban } from 'lucide-vue-next'
+import { api } from '@/api/client'
+import { authState } from '@/stores/auth'
+import { formatBytes, type DownloadTemplate, type MediaItem } from '@/types'
+import MediaViewerModal from '@/components/MediaViewerModal.vue'
+import FolderPickerModal from '@/components/FolderPickerModal.vue'
+
+const isAdmin = computed(() => !authState.authEnabled || authState.authenticated)
+
+const queryText = ref('')
+const suggestions = ref<{ tag_en: string; alias_zh?: string; category: string; count: number }[]>([])
+const showSuggestions = ref(false)
+const dirPrefix = ref('')
+const ratingFilter = ref('')
+const mediaType = ref('')
+const excludeAi = ref(false)
+const maxAiScore = ref(0.85)
+const excludeRealPhoto = ref(false)
+const excludeUntagged = ref(false)
+const sortBy = ref('mtime_desc')
+const page = ref(1)
+const pageSize = ref(48)
+const cardWidth = ref(210)
+
+const total = ref(0)
+const items = ref<MediaItem[]>([])
+const loading = ref(false)
+const activeItem = ref<MediaItem | null>(null)
+const templates = ref<DownloadTemplate[]>([])
+const folderPickerOpen = ref(false)
+
+// Batch manual tagging & batch blocking (for Custom OC training)
+const batchMode = ref(false)
+const selectedHashes = ref<Set<string>>(new Set())
+const lastBatchIdx = ref<number | null>(null)
+const lastBatchSelectVal = ref(true)
+const batchTagEn = ref('')
+const batchTagZh = ref('')
+const batchTagCat = ref('character')
+const batchTagSuggestions = ref<{ tag_en: string; alias_zh?: string; category: string; count: number; source: string }[]>([])
+const showBatchSuggestions = ref(false)
+const batchMsg = ref('')
+const batchBusy = ref(false)
+
+let batchAcTimer: number | undefined
+function fetchBatchSuggestions(query: string) {
+  clearTimeout(batchAcTimer)
+  batchAcTimer = window.setTimeout(async () => {
+    try {
+      const res = await api.autocompleteTags(query, 'manual')
+      batchTagSuggestions.value = res.items || []
+      showBatchSuggestions.value = batchTagSuggestions.value.length > 0
+    } catch {
+      batchTagSuggestions.value = []
+    }
+  }, 140)
+}
+
+function pickBatchSuggestion(s: { tag_en: string; alias_zh?: string; category: string }) {
+  batchTagEn.value = s.tag_en
+  if (s.alias_zh) batchTagZh.value = s.alias_zh
+  if (['character', 'copyright', 'general', 'artist', 'meta'].includes(s.category)) {
+    batchTagCat.value = s.category
+  }
+  showBatchSuggestions.value = false
+}
+
+async function loadSettings() {
+  try {
+    const res = await api.getSettings()
+    templates.value = res.values?.download_templates || []
+  } catch {
+    // ignore
+  }
+}
+
+async function search(resetPage = false) {
+  if (resetPage) page.value = 1
+  loading.value = true
+  showSuggestions.value = false
+  try {
+    const res = await api.searchGallery({
+      q: queryText.value,
+      dir_prefix: dirPrefix.value,
+      rating: ratingFilter.value,
+      media_type: mediaType.value,
+      exclude_ai: excludeAi.value,
+      max_ai_score: maxAiScore.value,
+      exclude_real_photo: excludeRealPhoto.value,
+      exclude_untagged: excludeUntagged.value,
+      sort: sortBy.value,
+      page: page.value,
+      page_size: pageSize.value,
+    })
+    total.value = res.total
+    items.value = res.items
+    lastBatchIdx.value = null
+  } finally {
+    loading.value = false
+  }
+}
+
+async function onViewerBoundary(dir: -1 | 1) {
+  const maxPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+  const targetPage = page.value + dir
+  if (targetPage < 1 || targetPage > maxPage) return
+  page.value = targetPage
+  await search(false)
+  if (items.value.length > 0) {
+    activeItem.value = dir === 1 ? items.value[0] : items.value[items.value.length - 1]
+  }
+}
+
+let acTimer: number | undefined
+watch(queryText, (val) => {
+  clearTimeout(acTimer)
+  const parts = val.trim().split(/\s+/)
+  const last = parts[parts.length - 1]?.replace(/^-/, '') || ''
+  if (!last) {
+    suggestions.value = []
+    return
+  }
+  acTimer = window.setTimeout(async () => {
+    try {
+      const res = await api.autocompleteTags(last)
+      suggestions.value = res.items || []
+      showSuggestions.value = suggestions.value.length > 0
+    } catch {
+      suggestions.value = []
+    }
+  }, 180)
+})
+
+function applySuggestion(tagEn: string) {
+  const parts = queryText.value.trim().split(/\s+/)
+  const last = parts[parts.length - 1] || ''
+  const prefix = last.startsWith('-') ? '-' : ''
+  parts[parts.length - 1] = prefix + tagEn
+  queryText.value = parts.join(' ') + ' '
+  showSuggestions.value = false
+}
+
+function toggleBatchSelectAt(idx: number, shiftKey: boolean) {
+  const item = items.value[idx]
+  if (!item) return
+  const s = new Set(selectedHashes.value)
+  if (shiftKey && lastBatchIdx.value !== null && lastBatchIdx.value >= 0 && lastBatchIdx.value < items.value.length) {
+    const start = Math.min(lastBatchIdx.value, idx)
+    const end = Math.max(lastBatchIdx.value, idx)
+    for (let i = start; i <= end; i++) {
+      const h = items.value[i].content_hash
+      if (lastBatchSelectVal.value) s.add(h)
+      else s.delete(h)
+    }
+  } else {
+    const willSelect = !s.has(item.content_hash)
+    if (willSelect) s.add(item.content_hash)
+    else s.delete(item.content_hash)
+    lastBatchSelectVal.value = willSelect
+  }
+  lastBatchIdx.value = idx
+  selectedHashes.value = s
+}
+
+function selectAllCurrentPage() {
+  const s = new Set(selectedHashes.value)
+  for (const it of items.value) s.add(it.content_hash)
+  selectedHashes.value = s
+}
+
+function invertCurrentPageSelection() {
+  const s = new Set(selectedHashes.value)
+  for (const it of items.value) {
+    if (s.has(it.content_hash)) s.delete(it.content_hash)
+    else s.add(it.content_hash)
+  }
+  selectedHashes.value = s
+}
+
+async function submitBatchTag() {
+  if (selectedHashes.value.size === 0 || !batchTagEn.value.trim()) return
+  batchBusy.value = true
+  batchMsg.value = ''
+  try {
+    const cnt = selectedHashes.value.size
+    const tagLabel = batchTagZh.value.trim() ? `${batchTagZh.value.trim()} (${batchTagEn.value.trim()})` : batchTagEn.value.trim()
+    await api.updateManualTags({
+      content_hashes: Array.from(selectedHashes.value),
+      add_tags: [
+        {
+          tag_name: batchTagEn.value.trim(),
+          category: batchTagCat.value,
+          alias_zh: batchTagZh.value.trim() || undefined,
+        },
+      ],
+    })
+    selectedHashes.value = new Set()
+    lastBatchIdx.value = null
+    batchMsg.value = `已为 ${cnt} 张图片批量写入锁定标签「${tagLabel}」（正样本）`
+    await search()
+  } catch (e: any) {
+    batchMsg.value = `批量打标失败：${e.message}`
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function submitBatchBlock() {
+  if (selectedHashes.value.size === 0 || !batchTagEn.value.trim()) return
+  batchBusy.value = true
+  batchMsg.value = ''
+  try {
+    const cnt = selectedHashes.value.size
+    const tagLabel = batchTagZh.value.trim() ? `${batchTagZh.value.trim()} (${batchTagEn.value.trim()})` : batchTagEn.value.trim()
+    await api.updateManualTags({
+      content_hashes: Array.from(selectedHashes.value),
+      remove_tags: [batchTagEn.value.trim()],
+    })
+    selectedHashes.value = new Set()
+    lastBatchIdx.value = null
+    batchMsg.value = `已为 ${cnt} 张图片批量禁用/屏蔽「${tagLabel}」（已自动记为 OC 小模型 3× 权重纠错负样本）`
+    await search()
+  } catch (e: any) {
+    batchMsg.value = `批量禁用失败：${e.message}`
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+function onCardClick(item: MediaItem, idx: number, e: MouseEvent) {
+  if (batchMode.value) {
+    if (e.shiftKey) e.preventDefault()
+    toggleBatchSelectAt(idx, e.shiftKey)
+  } else {
+    activeItem.value = item
+  }
+}
+
+onMounted(() => {
+  loadSettings()
+  search(true)
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <!-- Search & Filter Toolbar -->
+    <div class="card p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[280px]">
+          <Search class="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+          <input
+            v-model="queryText"
+            class="input w-full pl-9"
+            placeholder="搜索中文或英文 Tag（空格=AND，-tag=排除，a|b=OR，例如：白丝 雷电将军 -nude）"
+            @keyup.enter="search(true)"
+            @focus="showSuggestions = suggestions.length > 0"
+          />
+          <!-- Autocomplete dropdown -->
+          <div
+            v-if="showSuggestions"
+            class="absolute left-0 right-0 top-10 z-30 max-h-64 overflow-y-auto rounded-lg border border-slate-700 bg-surface-900 shadow-2xl"
+          >
+            <button
+              v-for="s in suggestions"
+              :key="s.tag_en"
+              class="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-surface-800"
+              @mousedown.prevent="applySuggestion(s.tag_en)"
+            >
+              <div>
+                <span class="font-medium text-white">{{ s.alias_zh || s.tag_en }}</span>
+                <span v-if="s.alias_zh" class="ml-2 font-mono text-slate-400">{{ s.tag_en }}</span>
+              </div>
+              <span class="text-slate-500">{{ s.category }} · {{ s.count }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <input v-model="dirPrefix" class="input w-52 font-mono text-xs" placeholder="按目录前缀筛选..." />
+          <button class="btn-secondary px-2.5" title="选择目录" @click="folderPickerOpen = true">
+            <FolderOpen class="h-4 w-4" />
+          </button>
+        </div>
+
+        <button class="btn-primary" @click="search(true)">
+          <Search class="h-4 w-4" /> 搜索
+        </button>
+      </div>
+
+      <!-- Secondary Filters -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <select v-model="ratingFilter" class="input text-xs py-1" @change="search(true)">
+            <option value="">全部分级</option>
+            <option value="general">全年龄 (general)</option>
+            <option value="sensitive">轻微擦边 (sensitive)</option>
+            <option value="questionable">可疑擦边 (questionable)</option>
+            <option value="explicit">R18 色情 (explicit)</option>
+            <option value="questionable,explicit">全部 NSFW (Q+R)</option>
+          </select>
+
+          <select v-model="mediaType" class="input text-xs py-1" @change="search(true)">
+            <option value="">图片 + 动图 + 视频</option>
+            <option value="image">仅静态图片</option>
+            <option value="gif">仅动图 (GIF/WebP)</option>
+            <option value="video">仅视频 (MMD等)</option>
+          </select>
+
+          <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-950 px-2.5 py-1 cursor-pointer">
+            <input v-model="excludeAi" type="checkbox" class="accent-purple-500" @change="search(true)" />
+            <Sparkles class="h-3.5 w-3.5 text-purple-400" />
+            <span>排除 AI 图</span>
+            <template v-if="excludeAi">
+              <input v-model.number="maxAiScore" type="range" min="0.3" max="0.99" step="0.05" class="w-16 accent-purple-500" @change="search(true)" />
+              <span class="font-mono text-purple-300">{{ Math.round(maxAiScore * 100) }}%</span>
+            </template>
+          </label>
+
+          <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-950 px-2.5 py-1 cursor-pointer">
+            <input v-model="excludeRealPhoto" type="checkbox" class="accent-indigo-500" @change="search(true)" />
+            <span>排除三次元/实拍</span>
+          </label>
+
+          <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-950 px-2.5 py-1 cursor-pointer">
+            <input v-model="excludeUntagged" type="checkbox" class="accent-emerald-500" @change="search(true)" />
+            <span>排除未打标</span>
+          </label>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <button
+            v-if="isAdmin"
+            class="btn text-xs py-1"
+            :class="batchMode ? 'bg-emerald-600 text-white' : 'btn-secondary'"
+            @click="batchMode = !batchMode"
+          >
+            <CheckSquare class="h-3.5 w-3.5" /> {{ batchMode ? `批量打标中 (${selectedHashes.size})` : '批量手动打标' }}
+          </button>
+
+          <select v-model="sortBy" class="input text-xs py-1" @change="search(true)">
+            <option value="mtime_desc">修改时间：最新优先</option>
+            <option value="mtime_asc">修改时间：最早优先</option>
+            <option value="res_desc">分辨率：最高优先</option>
+            <option value="size_desc">体积：最大优先</option>
+            <option value="ai_desc">AI 评分：最高优先</option>
+          </select>
+
+          <div class="hidden md:flex items-center gap-1.5 text-slate-400">
+            <SlidersHorizontal class="h-3.5 w-3.5" />
+            <input v-model.number="cardWidth" type="range" min="140" max="340" step="10" class="w-20 accent-indigo-500" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Batch Manual Tagging & Blocking Bar (with Shift+Click Range Select & Prioritized Autocomplete) -->
+      <div v-if="batchMode" class="relative space-y-2 rounded-lg border border-emerald-700/50 bg-emerald-950/30 p-2.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <Tag class="h-4 w-4 text-emerald-400" />
+          <span class="text-xs text-emerald-200 font-medium">已选 {{ selectedHashes.size }} 张：</span>
+          <div class="relative">
+            <input
+              v-model="batchTagEn"
+              class="input text-xs w-52"
+              placeholder="英文Tag或输中文联想..."
+              @focus="fetchBatchSuggestions(batchTagEn || batchTagZh)"
+              @input="fetchBatchSuggestions(batchTagEn)"
+              @blur="() => { showBatchSuggestions = false }"
+            />
+            <div
+              v-if="showBatchSuggestions && batchTagSuggestions.length > 0"
+              class="absolute left-0 top-9 z-40 w-80 max-h-60 overflow-y-auto rounded-lg border border-slate-700 bg-surface-900 shadow-2xl divide-y divide-slate-800/60"
+            >
+              <button
+                v-for="s in batchTagSuggestions"
+                :key="s.tag_en"
+                class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-surface-800"
+                @mousedown.prevent="pickBatchSuggestion(s)"
+              >
+                <div class="min-w-0 truncate">
+                  <span
+                    class="mr-1.5 rounded px-1 py-0.5 text-[10px] font-semibold"
+                    :class="
+                      s.source === 'user_custom'
+                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
+                        : s.source === 'model_vocab'
+                          ? 'bg-indigo-950 text-indigo-300 border border-indigo-700/50'
+                          : 'bg-slate-800 text-slate-400'
+                    "
+                  >
+                    {{ s.source === 'user_custom' ? '自建' : s.source === 'model_vocab' ? '模型' : '词典' }}
+                  </span>
+                  <span class="font-medium text-white">{{ s.alias_zh || s.tag_en }}</span>
+                  <span v-if="s.alias_zh" class="ml-1.5 font-mono text-[11px] text-slate-400">{{ s.tag_en }}</span>
+                </div>
+                <span class="text-[10px] text-slate-500 shrink-0">{{ s.category }}<template v-if="s.count > 0"> · {{ s.count }}</template></span>
+              </button>
+            </div>
+          </div>
+          <input
+            v-model="batchTagZh"
+            class="input text-xs w-36"
+            placeholder="中文别名 (可联想)"
+            @focus="fetchBatchSuggestions(batchTagZh || batchTagEn)"
+            @input="fetchBatchSuggestions(batchTagZh)"
+            @blur="() => { showBatchSuggestions = false }"
+          />
+          <select v-model="batchTagCat" class="input text-xs">
+            <option value="character">角色</option>
+            <option value="copyright">作品</option>
+            <option value="general">通用</option>
+            <option value="artist">画师</option>
+            <option value="meta">来源/元标签</option>
+          </select>
+          <button
+            class="btn-emerald text-xs"
+            :disabled="batchBusy || selectedHashes.size === 0 || !batchTagEn.trim()"
+            @click="submitBatchTag"
+          >
+            批量写入锁定 (正样本)
+          </button>
+          <button
+            class="btn-danger text-xs"
+            title="永久屏蔽该标签，并自动记为自定义 OC 小模型的 3× 权重纠错负样本"
+            :disabled="batchBusy || selectedHashes.size === 0 || !batchTagEn.trim()"
+            @click="submitBatchBlock"
+          >
+            <Ban class="h-3.5 w-3.5" /> 批量禁用 (负样本)
+          </button>
+          <button class="btn-secondary text-xs py-1" @click="selectAllCurrentPage">全选本页</button>
+          <button class="btn-secondary text-xs py-1" @click="invertCurrentPageSelection">反选本页</button>
+          <button class="btn-secondary text-xs py-1" @click="selectedHashes = new Set(); lastBatchIdx = null">清空</button>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>快捷操作：先点击一张图片，再按住 <kbd class="rounded border border-slate-700 bg-surface-950 px-1 py-0.5 font-mono text-slate-200">Shift</kbd> 点击另一张即可区间连选；操作完成后会保留标签名方便翻页继续打标/禁用。</span>
+          <span v-if="batchMsg" class="text-emerald-300 font-medium">{{ batchMsg }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Result Meta -->
+    <div class="flex items-center justify-between text-xs text-slate-400 px-1">
+      <span>共找到 <strong class="text-white">{{ total }}</strong> 个文件（当前第 {{ page }} 页）</span>
+      <div class="flex items-center gap-2">
+        <button class="btn-secondary py-1 text-xs" :disabled="page <= 1" @click="page--; search()">上一页</button>
+        <button class="btn-secondary py-1 text-xs" :disabled="page * pageSize >= total" @click="page++; search()">下一页</button>
+      </div>
+    </div>
+
+    <!-- Responsive Media Grid -->
+    <div v-if="loading" class="py-20 text-center text-slate-400">加载图库中...</div>
+    <div v-else-if="items.length === 0" class="card py-20 text-center space-y-2">
+      <div class="text-slate-300 font-medium">暂无匹配的媒体文件</div>
+      <div class="text-xs text-slate-500">请先前往「扫描与外接盘」添加图片目录并开始扫描，或放宽筛选条件。</div>
+    </div>
+    <div
+      v-else
+      class="grid gap-3"
+      :style="{ gridTemplateColumns: `repeat(auto-fill, minmax(${cardWidth}px, 1fr))` }"
+    >
+      <div
+        v-for="(item, idx) in items"
+        :key="item.location_id"
+        class="group card overflow-hidden cursor-pointer transition-all hover:border-indigo-500/70"
+        :class="[
+          selectedHashes.has(item.content_hash) ? 'ring-2 ring-emerald-500' : '',
+          batchMode ? 'select-none' : '',
+        ]"
+        @click="onCardClick(item, idx, $event)"
+      >
+        <div class="relative aspect-[4/5] bg-surface-950 flex items-center justify-center overflow-hidden">
+          <img
+            :src="item.thumb_url"
+            :alt="item.filename"
+            loading="lazy"
+            class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+          />
+          <!-- Top badges -->
+          <div class="absolute top-1.5 left-1.5 flex flex-wrap gap-1">
+            <span
+              v-if="item.media_type === 'video'"
+              class="inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-sky-300"
+            >
+              <Film class="h-3 w-3" /> {{ Math.round(item.duration_sec) }}s
+            </span>
+            <span
+              v-else-if="item.media_type === 'gif'"
+              class="inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-amber-300"
+            >
+              <ImageIcon class="h-3 w-3" /> GIF
+            </span>
+            <span
+              v-if="item.rating === 'explicit'"
+              class="rounded bg-rose-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white"
+            >
+              R18
+            </span>
+            <span
+              v-else-if="item.rating === 'questionable'"
+              class="rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white"
+            >
+              Q
+            </span>
+            <span
+              v-if="item.ai_score >= 0.5"
+              class="rounded bg-purple-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white"
+            >
+              AI {{ Math.round(item.ai_score * 100) }}%
+            </span>
+            <span
+              v-else-if="item.ai_source === 'model_real'"
+              class="rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-slate-300"
+            >
+              AI {{ Math.round(item.ai_score * 100) }}%
+            </span>
+          </div>
+
+          <div class="absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-mono text-slate-200">
+            {{ item.width }}×{{ item.height }} · {{ formatBytes(item.file_size) }}
+          </div>
+        </div>
+
+        <div class="p-2 space-y-1">
+          <div class="truncate text-xs font-medium text-slate-200" :title="item.filename">{{ item.filename }}</div>
+          <div class="flex flex-wrap gap-1 overflow-hidden max-h-10">
+            <span
+              v-for="t in item.tags.slice(0, 4)"
+              :key="t.tag_name"
+              class="rounded bg-surface-800 px-1.5 py-0.5 text-[10px] text-slate-300 truncate max-w-[110px]"
+            >
+              {{ t.alias_zh || t.tag_name }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modals -->
+    <MediaViewerModal
+      :item="activeItem"
+      :items="items"
+      :has-prev-page="page > 1"
+      :has-next-page="page * pageSize < total"
+      :templates="templates"
+      @close="activeItem = null"
+      @select="(it) => { activeItem = it }"
+      @boundary="onViewerBoundary"
+      @updated="search()"
+    />
+    <FolderPickerModal
+      :open="folderPickerOpen"
+      :initial-path="dirPrefix"
+      title="选择筛选目录"
+      @close="folderPickerOpen = false"
+      @select="(p) => { dirPrefix = p; folderPickerOpen = false; search(true) }"
+    />
+  </div>
+</template>

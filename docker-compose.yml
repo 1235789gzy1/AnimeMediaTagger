@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: amt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-amt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-amt_secure_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-amt}
+    volumes:
+      - ${AMT_DATA_ROOT:-./truenas_data}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-amt} -d ${POSTGRES_DB:-amt}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: amt-qdrant
+    restart: unless-stopped
+    volumes:
+      - ${AMT_DATA_ROOT:-./truenas_data}/qdrant:/qdrant/storage
+
+  master:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        ORT_BACKEND: ${ORT_BACKEND:-cpu}
+    container_name: amt-master
+    restart: unless-stopped
+    privileged: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    ports:
+      - "${AMT_PORT:-8788}:8788"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-amt}:${POSTGRES_PASSWORD:-amt_secure_pass}@postgres:5432/${POSTGRES_DB:-amt}
+      QDRANT_URL: http://qdrant:6333
+      DATA_DIR: /data
+      CACHE_DIR: /cache
+      MODELS_DIR: /data/models
+      STATIC_DIR: /app/static
+      BROWSE_ROOT: /mnt
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      LOCAL_CPU_THREADS: ${LOCAL_CPU_THREADS:-4}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      # Hot-mount backend source & compiled frontend so updating code only requires `docker compose restart master`!
+      - ./backend/app:/app/app
+      - ./backend/static:/app/static
+      # Persistent app data & pre-downloaded models (put on SSD dataset!)
+      - ${AMT_DATA_ROOT:-./truenas_data}/app:/data
+      - ./backend/data/models:/data/models
+      # Thumbnail cache directory (put on SSD dataset; can also be changed inside Web Settings!)
+      - ${AMT_CACHE_ROOT:-./truenas_data}/cache:/cache
+      # TrueNAS ZFS pools + hot-plugged external NTFS drives (rslave lets host/container mounts propagate!)
+      - /mnt:/mnt:rslave
+      - /dev:/dev
+    devices:
+      # Pass through Intel i7-8700 UHD 630 iGPU for FFmpeg VA-API video decoding & OpenVINO GPU
+      - /dev/dri:/dev/dri
+    # Future: uncomment below after installing an NVIDIA GPU in TrueNAS SCALE (and set ORT_BACKEND=cuda)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  # Standalone Meme/Sticker Frontend (reverse proxy `meme.local` -> http://TrueNAS:8789)
+  meme-web:
+    image: nginx:alpine
+    container_name: amt-meme-web
+    restart: unless-stopped
+    depends_on:
+      - master
+    ports:
+      - "${MEME_PORT:-8789}:80"
+    volumes:
+      - ./frontend-meme/dist:/usr/share/nginx/html:ro
+      - ./deploy/meme-nginx.conf:/etc/nginx/conf.d/default.conf:ro

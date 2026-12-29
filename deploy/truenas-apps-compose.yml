@@ -1,0 +1,115 @@
+# ==============================================================================
+# TrueNAS SCALE 24.10+ / 27.0.0 「应用 (Apps) -> Install via YAML」标准配置模板
+# 使用前请修改以下 3 处：
+#   1. 把所有 `/mnt/your_ssd_pool/AnimeMediaTagger` 替换为你的实际 SSD 绝对路径
+#   2. 把 `CHANGE_ME_DB_PASS` 改为自定义数据库密码（建议纯字母+数字，两处需一致）
+#   3. 把 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 改为你的管理员账密（主站与表情包站共用）
+#
+# 可选：若你想给容器分配局域网独立 IP（Macvlan），可取消下方 macvlan 注释并去掉 ports。
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: amt
+      POSTGRES_PASSWORD: CHANGE_ME_DB_PASS
+      POSTGRES_DB: amt
+    volumes:
+      - amt_postgres_data:/var/lib/postgresql/data
+    networks:
+      - amt-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amt -d amt"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    volumes:
+      - /mnt/your_ssd_pool/AnimeMediaTagger/truenas_data/qdrant:/qdrant/storage
+    networks:
+      - amt-internal
+
+  master:
+    build:
+      context: /mnt/your_ssd_pool/AnimeMediaTagger/backend
+      dockerfile: Dockerfile
+      args:
+        # 可选: cpu | openvino (Intel CPU 加速) | cuda (NVIDIA 独显)
+        ORT_BACKEND: cpu
+    restart: unless-stopped
+    privileged: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    ports:
+      - "8788:8788"
+    environment:
+      DATABASE_URL: postgresql+psycopg://amt:CHANGE_ME_DB_PASS@postgres:5432/amt
+      QDRANT_URL: http://qdrant:6333
+      DATA_DIR: /data
+      CACHE_DIR: /cache
+      MODELS_DIR: /data/models
+      STATIC_DIR: /app/static
+      BROWSE_ROOT: /mnt
+      HF_ENDPOINT: https://hf-mirror.com
+      LOCAL_CPU_THREADS: "4"
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: CHANGE_ME_ADMIN_PASS
+      API_TOKEN: ""
+    volumes:
+      - /mnt/your_ssd_pool/AnimeMediaTagger/backend/app:/app/app
+      - /mnt/your_ssd_pool/AnimeMediaTagger/backend/static:/app/static
+      - /mnt/your_ssd_pool/AnimeMediaTagger/truenas_data/app:/data
+      - /mnt/your_ssd_pool/AnimeMediaTagger/backend/data/models:/data/models
+      - /mnt/your_ssd_pool/AnimeMediaTagger/truenas_data/cache:/cache
+      - /mnt:/mnt:rslave
+      - /dev:/dev
+    # Intel 核显直通（用于 FFmpeg VA-API 视频硬解/硬转码；若主板无核显请删掉下面两行）
+    devices:
+      - /dev/dri:/dev/dri
+    networks:
+      - amt-internal
+      # 若使用 Macvlan 独立 IP，请删掉上方 ports 并改为：
+      # your_macvlan_net:
+      #   ipv4_address: 192.168.1.60
+      #   mac_address: 02:42:c0:a8:01:3c
+
+  meme-web:
+    image: nginx:alpine
+    restart: unless-stopped
+    # 兼容 TrueNAS SMB 数据集 ACL，防止 nginx 非 root 用户报 Permission denied
+    command:
+      - sh
+      - -c
+      - sed -i 's/^user .*/user root;/' /etc/nginx/nginx.conf && exec nginx -g 'daemon off;'
+    depends_on:
+      - master
+    ports:
+      - "8789:80"
+    volumes:
+      - /mnt/your_ssd_pool/AnimeMediaTagger/frontend-meme/dist:/usr/share/nginx/html:ro
+      - /mnt/your_ssd_pool/AnimeMediaTagger/deploy/meme-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - amt-internal
+      # 若使用 Macvlan 独立 IP，请删掉上方 ports 并改为：
+      # your_macvlan_net:
+      #   ipv4_address: 192.168.1.61
+      #   mac_address: 02:42:c0:a8:01:3d
+
+networks:
+  amt-internal:
+    driver: bridge
+  # 若使用 Macvlan，请取消下方注释，并将上方 amt-internal 加上 `internal: true`：
+  # your_macvlan_net:
+  #   external: true
+
+volumes:
+  amt_postgres_data:

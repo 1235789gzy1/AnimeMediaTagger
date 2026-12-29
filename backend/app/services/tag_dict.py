@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import logging
+from pathlib import Path
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+
+from ..models import MediaTag, TagAlias
+
+logger = logging.getLogger(__name__)
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+BUILTIN_FULL_GZ = DATA_DIR / "danbooru_zh_builtin.csv.gz"
+BUILTIN_FALLBACK_JSON = DATA_DIR / "zh_tags_builtin.json"
+
+# Fast in-memory index loaded once at startup:
+# tag_en -> (alias_zh, category, synonyms_zh)
+_BUILTIN_MAP: dict[str, tuple[str, str, str]] = {}
+_BUILTIN_LOADED = False
+
+
+def _ensure_builtin_loaded() -> None:
+    global _BUILTIN_LOADED
+    if _BUILTIN_LOADED:
+        return
+    _BUILTIN_LOADED = True
+
+    if BUILTIN_FULL_GZ.exists():
+        try:
+            with gzip.open(BUILTIN_FULL_GZ, "rt", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    t_en = (row.get("tag_en") or "").strip().lower()
+                    zh = (row.get("alias_zh") or "").strip()
+                    cat = (row.get("category") or "general").strip()
+                    syns = (row.get("synonyms_zh") or "").strip()
+                    if t_en and zh:
+                        _BUILTIN_MAP[t_en] = (zh, cat, syns)
+            logger.info("Loaded %d built-in Chinese Danbooru tags into memory.", len(_BUILTIN_MAP))
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", BUILTIN_FULL_GZ, exc)
+
+    # Also merge curated fallback JSON (preserves handy custom overrides like 三次元/实拍照片)
+    if BUILTIN_FALLBACK_JSON.exists():
+        try:
+            items = json.loads(BUILTIN_FALLBACK_JSON.read_text(encoding="utf-8"))
+            for item in items:
+                t_en = item["tag_en"].strip().lower()
+                zh = item["alias_zh"].strip()
+                cat = item.get("category", "general")
+                if t_en not in _BUILTIN_MAP:
+                    _BUILTIN_MAP[t_en] = (zh, cat, "")
+                else:
+                    # Keep curated zh in synonyms if different so both search cleanly
+                    old_zh, old_cat, old_syn = _BUILTIN_MAP[t_en]
+                    if zh != old_zh and zh not in old_syn:
+                        merged_syn = f"{old_syn}|{zh}" if old_syn else zh
+                        _BUILTIN_MAP[t_en] = (old_zh, old_cat, merged_syn)
+        except Exception as exc:
+            logger.warning("Failed to merge %s: %s", BUILTIN_FALLBACK_JSON, exc)
+
+
+def seed_builtin_tag_aliases(_db: Session) -> int:
+    """Warm up the 42,500+ in-memory Chinese Danbooru tag dictionary (custom user aliases live in TagAlias table)."""
+    _ensure_builtin_loaded()
+    return len(_BUILTIN_MAP)
+
+
+def get_zh_map(db: Session, en_tags: list[str]) -> dict[str, str]:
+    """O(1) lookup from 42,500+ built-in Chinese tags, overlaid with user custom TagAlias overrides."""
+    _ensure_builtin_loaded()
+    if not en_tags:
+        return {}
+    unique = list(set(en_tags))
+    out: dict[str, str] = {}
+    for t in unique:
+        hit = _BUILTIN_MAP.get(t)
+        if hit:
+            out[t] = hit[0]
+
+    # User custom DB aliases take highest precedence
+    rows = db.query(TagAlias).filter(TagAlias.tag_en.in_(unique), TagAlias.is_custom == True).all()
+    for r in rows:
+        out[r.tag_en] = r.alias_zh
+    return out
+
+
+def resolve_query_token_to_en_tags(db: Session, token: str) -> list[str]:
+    """
+    Resolve a user search token (Chinese main name, Chinese synonym, or English) to canonical Danbooru tags.
+    Example: '雷电将军' -> ['raiden_shogun'], '打码' -> ['censored', 'mosaic_censoring'], '欧派' -> ['breasts'].
+    """
+    _ensure_builtin_loaded()
+    tok = token.strip()
+    if not tok:
+        return []
+    low = tok.lower().replace(" ", "_")
+
+    resolved: list[str] = []
+
+    # 1. Custom DB aliases first
+    custom_rows = (
+        db.query(TagAlias.tag_en)
+        .filter(
+            TagAlias.is_custom == True,
+            or_(TagAlias.alias_zh.ilike(f"%{tok}%"), TagAlias.tag_en.ilike(f"%{low}%")),
+        )
+        .limit(20)
+        .all()
+    )
+    for (t_en,) in custom_rows:
+        resolved.append(t_en)
+
+    # 2. Exact built-in zh/synonym matches, then substring matches
+    exact_hits: list[str] = []
+    sub_hits: list[str] = []
+    for t_en, (zh, _cat, syns) in _BUILTIN_MAP.items():
+        if t_en == low or zh == tok or (syns and tok in syns.split("|")):
+            exact_hits.append(t_en)
+        elif tok in zh or (syns and tok in syns) or (len(low) >= 3 and low in t_en):
+            if len(sub_hits) < 25:
+                sub_hits.append(t_en)
+
+    resolved.extend(exact_hits)
+    if not exact_hits:
+        resolved.extend(sub_hits[:15])
+    if low not in resolved:
+        resolved.insert(0, low)
+    return list(dict.fromkeys(resolved))[:30]
+
+
+def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search") -> list[dict]:
+    """
+    Tag autocomplete with strict priority tiers:
+    - mode='manual':
+        1. Tier 1 (`user_custom`): User's own manually-created tags (manual_add, custom OC models, custom aliases) — HIGHEST priority!
+        2. Tier 2 (`model_vocab`): Tags from downloaded AI models' vocabularies & AI-tagged library tags!
+        3. Tier 3 (`builtin_dict`): 42,512-entry Chinese/English Danbooru dictionary fallback.
+    - mode='search': prioritizes real library tag frequency + user custom tags.
+    """
+    from ..models import CustomConceptModel
+    from .inference import inference_manager
+
+    _ensure_builtin_loaded()
+    term = q.strip()
+    low = term.lower().replace(" ", "_")
+    cand_en = set(resolve_query_token_to_en_tags(db, term)) if term else set()
+
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    def _matches(t_en: str, zh: str | None) -> bool:
+        if not term:
+            return True
+        if low in t_en or t_en in cand_en:
+            return True
+        if zh and term.lower() in zh.lower():
+            return True
+        hit = _BUILTIN_MAP.get(t_en)
+        if hit:
+            b_zh, _b_cat, b_syn = hit
+            if term in b_zh or (b_syn and term in b_syn):
+                return True
+        return False
+
+    # ---------------- TIER 1: User-created tags (HIGHEST PRIORITY!) ----------------
+    manual_rows = (
+        db.query(
+            MediaTag.tag_name,
+            MediaTag.category,
+            func.count(func.distinct(MediaTag.content_hash)).label("cnt"),
+        )
+        .filter(MediaTag.source_type == "manual_add")
+        .group_by(MediaTag.tag_name, MediaTag.category)
+        .order_by(func.count(func.distinct(MediaTag.content_hash)).desc())
+        .all()
+    )
+    custom_aliases = db.query(TagAlias).filter(TagAlias.is_custom == True).all()
+    custom_zh_map = {a.tag_en: a.alias_zh for a in custom_aliases}
+    custom_oc_rows = db.query(CustomConceptModel).all()
+
+    tier1_candidates: list[tuple[str, str, str | None, int]] = []
+    t1_seen: set[str] = set()
+
+    # 1a. Tags already manually added to images
+    for tn, cat, cnt in manual_rows:
+        zh = custom_zh_map.get(tn) or (_BUILTIN_MAP[tn][0] if tn in _BUILTIN_MAP else None)
+        if _matches(tn, zh):
+            t1_seen.add(tn)
+            tier1_candidates.append((tn, cat, zh, int(cnt)))
+
+    # 1b. Trained custom OC models
+    for oc in custom_oc_rows:
+        if oc.tag_name not in t1_seen:
+            zh = oc.alias_zh or custom_zh_map.get(oc.tag_name)
+            if _matches(oc.tag_name, zh):
+                t1_seen.add(oc.tag_name)
+                tier1_candidates.append((oc.tag_name, oc.category, zh, oc.positive_count))
+
+    # 1c. User-created custom aliases in Settings
+    for a in custom_aliases:
+        if a.tag_en not in t1_seen and _matches(a.tag_en, a.alias_zh):
+            t1_seen.add(a.tag_en)
+            tier1_candidates.append((a.tag_en, a.category, a.alias_zh, 0))
+
+    for tn, cat, zh, cnt in tier1_candidates:
+        if len(results) >= limit:
+            break
+        seen.add(tn)
+        results.append(
+            {
+                "tag_en": tn,
+                "alias_zh": zh,
+                "category": cat,
+                "count": cnt,
+                "source": "user_custom",
+            }
+        )
+
+    # ---------------- TIER 2: Model-provided tags (Library AI tags + Downloaded Model Vocab) ----------------
+    if len(results) < limit:
+        q_ai = db.query(
+            MediaTag.tag_name,
+            MediaTag.category,
+            func.count(MediaTag.id).label("cnt"),
+        ).filter(MediaTag.source_type == "ai_model")
+        if term:
+            q_ai = q_ai.filter(or_(MediaTag.tag_name.in_(list(cand_en)), MediaTag.tag_name.ilike(f"%{low}%")))
+        ai_rows = (
+            q_ai.group_by(MediaTag.tag_name, MediaTag.category)
+            .order_by(func.count(MediaTag.id).desc())
+            .limit(limit * 2)
+            .all()
+        )
+        zh_lookup = get_zh_map(db, [r[0] for r in ai_rows])
+        for tn, cat, cnt in ai_rows:
+            if len(results) >= limit:
+                break
+            if tn in seen:
+                continue
+            seen.add(tn)
+            results.append(
+                {
+                    "tag_en": tn,
+                    "alias_zh": zh_lookup.get(tn),
+                    "category": cat,
+                    "count": int(cnt),
+                    "source": "model_vocab",
+                }
+            )
+
+    # 2b. Full vocabulary of downloaded ONNX tagger models (WD14 / Camie v2 / PixAI v0.9)
+    if term and len(results) < limit:
+        model_vocab = inference_manager.get_all_downloaded_tagger_vocab(db)
+        exact_m: list[tuple[str, str, str | None]] = []
+        sub_m: list[tuple[str, str, str | None]] = []
+        for tn, cat in model_vocab:
+            if tn in seen:
+                continue
+            hit = _BUILTIN_MAP.get(tn)
+            zh = hit[0] if hit else None
+            syns = hit[2] if hit else ""
+            if tn == low or tn.startswith(low) or (zh and (zh == term or zh.startswith(term))):
+                exact_m.append((tn, cat, zh))
+            elif low in tn or (zh and term in zh) or (syns and term in syns):
+                if len(sub_m) < limit * 2:
+                    sub_m.append((tn, cat, zh))
+
+        for tn, cat, zh in exact_m + sub_m:
+            if len(results) >= limit:
+                break
+            if tn in seen:
+                continue
+            seen.add(tn)
+            results.append(
+                {
+                    "tag_en": tn,
+                    "alias_zh": zh,
+                    "category": cat,
+                    "count": 0,
+                    "source": "model_vocab",
+                }
+            )
+
+    # ---------------- TIER 3: Built-in 42,512 Chinese Danbooru Dictionary fallback ----------------
+    if term and len(results) < limit:
+        for tn, (zh, cat, syns) in _BUILTIN_MAP.items():
+            if len(results) >= limit:
+                break
+            if tn in seen:
+                continue
+            if term in zh or (syns and term in syns) or low in tn:
+                seen.add(tn)
+                results.append(
+                    {
+                        "tag_en": tn,
+                        "alias_zh": zh,
+                        "category": cat,
+                        "count": 0,
+                        "source": "builtin_dict",
+                    }
+                )
+
+    if mode == "search":
+        # In gallery search, keep user_custom boosted slightly while sorting primarily by actual library count
+        results.sort(key=lambda x: (0 if x["count"] > 0 else 1, -x["count"], 0 if x["source"] == "user_custom" else 1))
+    # In mode='manual', preserve strict priority order: user_custom -> model_vocab -> builtin_dict!
+    return results[:limit]
+
+
+def search_builtin_dictionary(q: str = "", limit: int = 100) -> list[dict]:
+    _ensure_builtin_loaded()
+    term = q.strip()
+    low = term.lower().replace(" ", "_")
+    out: list[dict] = []
+    for idx, (t_en, (zh, cat, syns)) in enumerate(_BUILTIN_MAP.items()):
+        if not term or term in zh or (syns and term in syns) or low in t_en:
+            out.append(
+                {
+                    "id": -(idx + 1),
+                    "tag_en": t_en,
+                    "alias_zh": zh,
+                    "synonyms_zh": syns,
+                    "category": cat,
+                    "is_custom": False,
+                }
+            )
+            if len(out) >= limit:
+                break
+    return out

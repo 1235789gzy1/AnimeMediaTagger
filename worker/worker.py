@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""
+AnimeMediaTagger LAN GPU Worker Client
+Run on any Windows/Linux PC with a GPU on your LAN to accelerate tagging for your TrueNAS Master!
+No SMB mount needed — pulls compact resized JPEGs over HTTP and returns tags + embeddings.
+Supports both local CLI throttling and live remote pause/throttle controls from the Web UI.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import io
+import socket
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+from PIL import Image
+
+from inference_engine import WorkerInferenceEngine
+
+
+def detect_gpu_name() -> str:
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    return "Generic GPU / DirectML / CPU"
+
+
+def decode_frames(frames_b64: list[str]) -> list[Image.Image]:
+    imgs: list[Image.Image] = []
+    for b64 in frames_b64:
+        raw = base64.b64decode(b64)
+        with Image.open(io.BytesIO(raw)) as im:
+            imgs.append(im.convert("RGB"))
+    return imgs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AnimeMediaTagger LAN GPU Worker")
+    parser.add_argument("--server", required=True, help="TrueNAS Master URL, e.g. http://192.168.1.100:8765")
+    parser.add_argument("--name", default=socket.gethostname(), help="Display name in Web UI")
+    parser.add_argument("--worker-id", default=f"gpu-{socket.gethostname().lower()}-{uuid.getnode() & 0xffff:x}")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "directml", "cpu"])
+    parser.add_argument("--batch-size", type=int, default=4, help="Max images pulled per batch")
+    parser.add_argument("--throttle-ms", type=int, default=0, help="Sleep ms between tasks to limit GPU usage (e.g. 200)")
+    parser.add_argument("--gpu-mem-limit-mb", type=int, default=0, help="CUDA VRAM cap in MB (0 = unlimited)")
+    parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent / "models"))
+    parser.add_argument("--hf-endpoint", default="https://hf-mirror.com")
+    args = parser.parse_args()
+
+    server = args.server.rstrip("/")
+    engine = WorkerInferenceEngine(
+        models_dir=args.models_dir,
+        device=args.device,
+        gpu_mem_limit_mb=args.gpu_mem_limit_mb,
+        hf_endpoint=args.hf_endpoint,
+    )
+    _, detected_device = engine.select_providers()
+    gpu_name = detect_gpu_name()
+
+    print("============================================================")
+    print(f" AnimeMediaTagger 局域网 GPU 加速节点")
+    print(f" 主节点: {server}")
+    print(f" 节点名: {args.name} ({args.worker_id})")
+    print(f" 设备:   {detected_device} | {gpu_name}")
+    print(f" 限流:   batch={args.batch_size}, throttle={args.throttle_ms}ms, vram_cap={args.gpu_mem_limit_mb}MB")
+    print("============================================================")
+
+    # trust_env=False: never route LAN 192.168.x.x requests through Windows Clash/v2ray system proxy!
+    client = httpx.Client(timeout=120.0, trust_env=False)
+
+    # Register loop until master is reachable
+    control = {
+        "paused": False,
+        "max_batch_size": args.batch_size,
+        "throttle_ms": args.throttle_ms,
+        "max_concurrency": 1,
+    }
+    while True:
+        try:
+            r = client.post(
+                f"{server}/api/workers/register",
+                json={
+                    "worker_id": args.worker_id,
+                    "name": args.name,
+                    "hostname": socket.gethostname(),
+                    "device_type": detected_device,
+                    "gpu_name": gpu_name,
+                    "max_batch_size": args.batch_size,
+                    "throttle_ms": args.throttle_ms,
+                    "max_concurrency": 1,
+                },
+            )
+            r.raise_for_status()
+            control.update(r.json().get("control") or {})
+            print("[Worker] 已成功注册到主节点，开始监听任务队列...")
+            break
+        except Exception as exc:
+            print(f"[Worker] 连接主节点失败 ({exc})，5 秒后重试...")
+            time.sleep(5)
+
+    last_hb = time.monotonic()
+    recent_speed = 0.0
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now - last_hb >= 10.0:
+                try:
+                    hb = client.post(
+                        f"{server}/api/workers/heartbeat",
+                        json={
+                            "worker_id": args.worker_id,
+                            "current_speed_ips": recent_speed,
+                            "processed_delta": 0,
+                        },
+                    )
+                    if hb.status_code == 200:
+                        control.update(hb.json().get("control") or {})
+                except Exception as exc:
+                    print(f"[Worker] 心跳失败: {exc}")
+                last_hb = now
+
+            if control.get("paused"):
+                time.sleep(2.0)
+                continue
+
+            try:
+                batch_sz = int(control.get("max_batch_size") or args.batch_size)
+                pull_resp = client.post(
+                    f"{server}/api/workers/pull",
+                    json={"worker_id": args.worker_id, "batch_size": batch_sz},
+                )
+                if pull_resp.status_code != 200:
+                    time.sleep(3.0)
+                    continue
+                payload = pull_resp.json()
+                tasks = payload.get("tasks") or []
+                throttle_ms = int(payload.get("throttle_ms") or control.get("throttle_ms") or args.throttle_ms)
+            except Exception as exc:
+                print(f"[Worker] 拉取任务异常: {exc}")
+                time.sleep(3.0)
+                continue
+
+            if not tasks:
+                recent_speed = 0.0
+                time.sleep(2.0)
+                continue
+
+            t0 = time.monotonic()
+            results = []
+
+            # Parallel base64 JPEG decode across CPU threads
+            def _decode_task(task: dict):
+                try:
+                    return task, decode_frames(task["frames_b64"]), None
+                except Exception as exc:
+                    return task, None, str(exc)
+
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
+                decoded = list(pool.map(_decode_task, tasks))
+
+            # Group valid tasks by model_id for true GPU-batched CUDA inference!
+            by_model: dict[str, list[tuple[dict, list[Image.Image]]]] = defaultdict(list)
+            for task, imgs, err in decoded:
+                if err or not imgs:
+                    results.append(
+                        {
+                            "task_id": task["task_id"],
+                            "content_hash": task["content_hash"],
+                            "model_id": task.get("model_id") or "wd-vit-tagger-v3",
+                            "error": err or "empty frames",
+                        }
+                    )
+                else:
+                    mid = task.get("model_id") or "wd-vit-tagger-v3"
+                    by_model[mid].append((task, imgs))
+
+            for mid, group in by_model.items():
+                try:
+                    outs = engine.infer_batch([imgs for _, imgs in group], model_id=mid)
+                    for (task, _), out in zip(group, outs):
+                        results.append(
+                            {
+                                "task_id": task["task_id"],
+                                "content_hash": task["content_hash"],
+                                "model_id": out["model_id"],
+                                "tags": out["tags"],
+                                "rating": out["rating"],
+                                "nsfw_score": out["nsfw_score"],
+                                "embedding": out["embedding"],
+                                "embedding_model": out["embedding_model"],
+                            }
+                        )
+                except Exception as exc:
+                    # Fallback to per-item inference if batch fails (e.g. VRAM spike)
+                    print(f"[Worker] 批量推理回退逐张 ({mid}): {exc}")
+                    for task, imgs in group:
+                        try:
+                            out = engine.infer_frames(imgs, model_id=mid)
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": out["model_id"],
+                                    "tags": out["tags"],
+                                    "rating": out["rating"],
+                                    "nsfw_score": out["nsfw_score"],
+                                    "embedding": out["embedding"],
+                                    "embedding_model": out["embedding_model"],
+                                }
+                            )
+                        except Exception as item_exc:
+                            print(f"[Worker] 推理失败 task={task['task_id']}: {item_exc}")
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": mid,
+                                    "error": str(item_exc),
+                                }
+                            )
+
+            if throttle_ms > 0:
+                time.sleep((throttle_ms * len(results)) / 1000.0)
+
+            elapsed = max(0.01, time.monotonic() - t0)
+            recent_speed = len(results) / elapsed
+
+            try:
+                sub = client.post(
+                    f"{server}/api/workers/submit",
+                    json={"worker_id": args.worker_id, "results": results},
+                )
+                sub.raise_for_status()
+                print(
+                    f"[Worker] 完成 {len(results)} 张 | 速度 {recent_speed:.2f} 张/秒 | 限流延迟 {throttle_ms}ms"
+                )
+            except Exception as exc:
+                print(f"[Worker] 提交结果失败: {exc}")
+                time.sleep(2.0)
+
+    except KeyboardInterrupt:
+        print("\n[Worker] 已安全退出，未完成任务将由 TrueNAS 主节点自动回收。")
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    main()

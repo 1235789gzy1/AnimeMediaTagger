@@ -1,0 +1,516 @@
+from __future__ import annotations
+
+import fnmatch
+import logging
+import mimetypes
+import os
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from ..database import SessionLocal
+from ..models import FileLocation, MediaContent, ScanRoot, TaskItem, Volume
+from .hasher import compute_content_hash, inspect_ai_metadata
+from .inference import compute_structural_embedding
+from .media_io import classify_media_type, generate_thumbnail_and_probe
+from .runtime_settings import get_setting
+from .vector_store import vector_store
+
+logger = logging.getLogger(__name__)
+
+
+class ScanState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.is_scanning = False
+        self.scanned_files = 0
+        self.cache_hits = 0
+        self.new_contents = 0
+        self.incomplete_files = 0
+        self.removed_locations = 0
+        self.current_path = ""
+        self.last_finished_at: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "is_scanning": self.is_scanning,
+                "scanned_files": self.scanned_files,
+                "cache_hits": self.cache_hits,
+                "new_contents": self.new_contents,
+                "incomplete_files": self.incomplete_files,
+                "removed_locations": self.removed_locations,
+                "current_path": self.current_path,
+                "last_finished_at": self.last_finished_at,
+            }
+
+
+scan_state = ScanState()
+
+
+def normalize_path(p: str | Path) -> str:
+    return str(Path(p).resolve())
+
+
+def _is_under(path_str: str, root_str: str) -> bool:
+    p = normalize_path(path_str).lower() if os.name == "nt" else normalize_path(path_str)
+    r = normalize_path(root_str).lower() if os.name == "nt" else normalize_path(root_str)
+    return p == r or p.startswith(r.rstrip("/\\") + os.sep)
+
+
+def get_or_create_volume_for_path(db: Session, path_str: str) -> Volume:
+    """Resolve mount point / drive letter to a Volume row and mark it online."""
+    p = Path(path_str).resolve()
+    if os.name == "nt":
+        from .devices import get_windows_volume_info
+
+        mount_point = p.drive + "\\" if p.drive else str(p.anchor)
+        drive_clean = mount_point.rstrip(":\\")
+        raw_label, real_fs, serial = get_windows_volume_info(mount_point)
+        vol_uuid = f"win-{serial}" if serial else f"win-{drive_clean.lower()}"
+        vol_name = f"{raw_label} ({drive_clean}:)" if raw_label else f"本地磁盘 ({drive_clean}:)"
+        fs_type = real_fs or "ntfs"
+        removable = False
+    else:
+        # Walk up to find mount point (e.g., /mnt/pool1 or /mnt/external/usb_ntfs)
+        cur = p
+        while not os.path.ismount(str(cur)) and cur.parent != cur:
+            cur = cur.parent
+        mount_point = str(cur)
+        vol_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mount:{mount_point}"))
+        vol_name = cur.name or "root"
+        fs_type = "zfs/linux"
+        removable = mount_point.startswith("/mnt/external") or mount_point.startswith("/media")
+
+    vol = db.query(Volume).filter(Volume.mount_point == mount_point).first()
+    now = datetime.now(timezone.utc)
+    if vol is None:
+        vol = Volume(
+            name=vol_name,
+            uuid=vol_uuid,
+            mount_point=mount_point,
+            fs_type=fs_type,
+            is_removable=removable,
+            is_online=True,
+            last_seen_at=now,
+        )
+        db.add(vol)
+        db.flush()
+    else:
+        vol.is_online = True
+        vol.last_seen_at = now
+    return vol
+
+
+def refresh_volume_online_status(db: Session) -> dict[str, int]:
+    """Check all registered volumes; mark unmounted external drives as offline WITHOUT deleting their records."""
+    vols = db.query(Volume).all()
+    online_cnt = 0
+    offline_cnt = 0
+    for v in vols:
+        mp = Path(v.mount_point)
+        exists = mp.exists() and (os.name == "nt" or os.path.ismount(str(mp)) or any(mp.iterdir()) if mp.exists() else False)
+        v.is_online = bool(exists)
+        if v.is_online:
+            v.last_seen_at = datetime.now(timezone.utc)
+            online_cnt += 1
+        else:
+            offline_cnt += 1
+    db.commit()
+    return {"online": online_cnt, "offline": offline_cnt}
+
+
+def _matches_ignore(filename: str, rel_path: str, patterns_raw: str) -> bool:
+    if not patterns_raw:
+        return False
+    pats = [x.strip() for x in patterns_raw.replace(",", "\n").splitlines() if x.strip()]
+    for pat in pats:
+        if fnmatch.fnmatch(filename, pat) or fnmatch.fnmatch(rel_path, pat):
+            return True
+    return False
+
+
+def _mark_orphaned_if_unreferenced(db: Session, content_hash: str) -> None:
+    """Only mark MediaContent as orphaned when ZERO FileLocations (online OR offline!) reference it."""
+    cnt = (
+        db.query(func.count(FileLocation.id))
+        .filter(FileLocation.content_hash == content_hash, FileLocation.is_deleted == False)
+        .scalar()
+        or 0
+    )
+    mc = db.get(MediaContent, content_hash)
+    if mc is not None:
+        if cnt == 0 and mc.orphaned_at is None:
+            mc.orphaned_at = datetime.now(timezone.utc)
+        elif cnt > 0 and mc.orphaned_at is not None:
+            mc.orphaned_at = None
+
+
+def ingest_single_file(
+    db: Session,
+    file_path: str | Path,
+    volume: Volume | None = None,
+    enqueue_if_untagged: bool = True,
+    priority: int = 50,
+) -> dict[str, Any]:
+    """
+    Core content-addressed ingestion pipeline for a single file:
+    1. Quick mtime+size shortcut if already indexed and unchanged.
+    2. Compute fast BLAKE3 content hash.
+    3. If MediaContent already exists (even if moved from NTFS or renamed/overwritten with identical bytes):
+       -> ZERO AI compute! Instantly reuse tags, vectors, thumbnails & clear orphaned_at.
+    4. If new content: validate completeness (tolerates half-uploaded videos), inspect AI metadata,
+       generate WebP thumbnail, compute fast built-in structural embedding, and enqueue tagging task.
+    """
+    p = Path(file_path).resolve()
+    if not p.is_file():
+        return {"status": "missing"}
+
+    media_type = classify_media_type(p)
+    if not media_type:
+        return {"status": "ignored"}
+
+    try:
+        st = p.stat()
+    except OSError:
+        return {"status": "error"}
+
+    if st.st_size == 0:
+        return {"status": "empty"}
+
+    path_str = str(p)
+    existing_loc = db.query(FileLocation).filter(FileLocation.file_path == path_str).first()
+    if (
+        existing_loc is not None
+        and not existing_loc.is_deleted
+        and existing_loc.file_size == st.st_size
+        and abs(existing_loc.mtime - st.st_mtime) < 0.01
+    ):
+        existing_loc.last_verified_at = datetime.now(timezone.utc)
+        mc = db.get(MediaContent, existing_loc.content_hash)
+        if mc and mc.status != "incomplete":
+            return {"status": "unchanged", "content_hash": existing_loc.content_hash, "cache_hit": True}
+
+    # Compute fast BLAKE3 content hash
+    try:
+        content_hash = compute_content_hash(p)
+    except OSError as exc:
+        return {"status": "error", "error": str(exc)}
+
+    if volume is None:
+        volume = get_or_create_volume_for_path(db, path_str)
+
+    old_hash = existing_loc.content_hash if existing_loc is not None else None
+    mc = db.get(MediaContent, content_hash)
+    cache_hit = mc is not None and mc.status in ("done", "pending", "processing")
+
+    cache_dir = get_setting(db, "cache_dir")
+    infer_device = str(get_setting(db, "local_infer_device", "auto") or "auto")
+    cpu_threads = int(get_setting(db, "local_cpu_threads", 4) or 4)
+
+    if mc is None:
+        probe = generate_thumbnail_and_probe(
+            p, content_hash, media_type, cache_dir, infer_device=infer_device, cpu_threads=cpu_threads
+        )
+        ai_source, ai_score, ai_summary = inspect_ai_metadata(p)
+        mime = mimetypes.guess_type(path_str)[0] or "application/octet-stream"
+
+        if not probe.get("ok"):
+            # Damaged or half-uploaded file: record as incomplete without crashing or wasting AI compute
+            mc = MediaContent(
+                content_hash=content_hash,
+                media_type=media_type,
+                mime_type=mime,
+                file_size=st.st_size,
+                status="incomplete",
+                error_message=probe.get("error", "incomplete media"),
+                ai_source=ai_source,
+                ai_score=ai_score,
+                ai_metadata_summary=ai_summary,
+            )
+            db.add(mc)
+            db.flush()
+        else:
+            mc = MediaContent(
+                content_hash=content_hash,
+                media_type=probe.get("media_type", media_type),
+                mime_type=mime,
+                file_size=st.st_size,
+                width=int(probe.get("width", 0)),
+                height=int(probe.get("height", 0)),
+                duration_sec=float(probe.get("duration_sec", 0.0)),
+                frame_count=int(probe.get("frame_count", 1)),
+                thumb_path=probe.get("thumb_rel_path"),
+                phash=probe.get("phash"),
+                ai_source=ai_source,
+                ai_score=ai_score,
+                ai_metadata_summary=ai_summary,
+                status="pending",
+            )
+            db.add(mc)
+            db.flush()
+
+            # Compute immediate lightweight structural embedding from generated WebP thumb so dedup/search works instantly!
+            try:
+                from PIL import Image
+
+                thumb_abs = Path(cache_dir) / str(mc.thumb_path)
+                if thumb_abs.exists():
+                    with Image.open(thumb_abs) as tim:
+                        vec = compute_structural_embedding(tim)
+                        vector_store.upsert(db, content_hash, vec, "builtin-structural-v2")
+            except Exception as exc:
+                logger.debug("Initial structural embedding skipped for %s: %s", content_hash, exc)
+    else:
+        # Cache hit! Revive if it was in 30-day orphan grace window
+        if mc.orphaned_at is not None:
+            mc.orphaned_at = None
+        # Ensure thumbnail exists if user changed cache_dir
+        if mc.thumb_path and not (Path(cache_dir) / mc.thumb_path).exists() and mc.status != "incomplete":
+            probe = generate_thumbnail_and_probe(
+                p, content_hash, mc.media_type, cache_dir, infer_device=infer_device, cpu_threads=cpu_threads
+            )
+            if probe.get("ok"):
+                mc.thumb_path = probe.get("thumb_rel_path")
+
+    # Upsert FileLocation
+    now = datetime.now(timezone.utc)
+    if existing_loc is None:
+        loc = FileLocation(
+            content_hash=content_hash,
+            volume_id=volume.id,
+            file_path=path_str,
+            dir_path=str(p.parent),
+            filename=p.name,
+            ext=p.suffix.lower().lstrip("."),
+            file_size=st.st_size,
+            mtime=st.st_mtime,
+            ctime=st.st_ctime,
+            is_deleted=False,
+            last_verified_at=now,
+        )
+        db.add(loc)
+    else:
+        existing_loc.content_hash = content_hash
+        existing_loc.volume_id = volume.id
+        existing_loc.dir_path = str(p.parent)
+        existing_loc.filename = p.name
+        existing_loc.ext = p.suffix.lower().lstrip(".")
+        existing_loc.file_size = st.st_size
+        existing_loc.mtime = st.st_mtime
+        existing_loc.ctime = st.st_ctime
+        existing_loc.is_deleted = False
+        existing_loc.last_verified_at = now
+
+    db.flush()
+
+    # If file at this path was overwritten (e.g. half-uploaded video replaced by complete video), check old hash
+    if old_hash and old_hash != content_hash:
+        _mark_orphaned_if_unreferenced(db, old_hash)
+
+    # Enqueue AI tagging ONLY if content is not already tagged and not incomplete
+    enqueued = False
+    if enqueue_if_untagged and mc.status == "pending":
+        already_q = (
+            db.query(TaskItem)
+            .filter(TaskItem.content_hash == content_hash, TaskItem.status.in_(["queued", "leased"]))
+            .first()
+        )
+        if already_q is None:
+            db.add(
+                TaskItem(
+                    content_hash=content_hash,
+                    task_type="full_infer",
+                    priority=priority,
+                    status="queued",
+                )
+            )
+            enqueued = True
+
+    db.commit()
+    return {
+        "status": "incomplete" if mc.status == "incomplete" else "indexed",
+        "content_hash": content_hash,
+        "cache_hit": cache_hit,
+        "enqueued": enqueued,
+    }
+
+
+def run_scan_roots(
+    root_ids: list[int] | None = None,
+    enqueue_untagged: bool = True,
+    priority: int = 50,
+    library_type: str | None = None,
+) -> dict[str, Any]:
+    with scan_state.lock:
+        if scan_state.is_scanning:
+            return {"ok": False, "message": "已有扫描任务正在运行中"}
+        scan_state.is_scanning = True
+        scan_state.scanned_files = 0
+        scan_state.cache_hits = 0
+        scan_state.new_contents = 0
+        scan_state.incomplete_files = 0
+        scan_state.removed_locations = 0
+        scan_state.current_path = ""
+
+    db = SessionLocal()
+    try:
+        refresh_volume_online_status(db)
+        all_roots = db.query(ScanRoot).all()
+        excluded_paths = [normalize_path(r.path) for r in all_roots if not r.included]
+        included_roots = [
+            r
+            for r in all_roots
+            if r.included
+            and (root_ids is None or r.id in root_ids)
+            and (not library_type or library_type == "all" or (r.library_type or "anime") == library_type)
+        ]
+
+        for root in included_roots:
+            root_path = Path(root.path)
+            if not root_path.exists():
+                logger.info("Scan root offline/missing (skipping cleanly): %s", root.path)
+                continue
+
+            vol = get_or_create_volume_for_path(db, str(root_path))
+            root.volume_id = vol.id
+            db.commit()
+
+            seen_paths: set[str] = set()
+            norm_root = normalize_path(root_path)
+
+            if root.scan_subdirs:
+                walker = os.walk(norm_root)
+            else:
+                try:
+                    entries = os.listdir(norm_root)
+                    files_only = [e for e in entries if (Path(norm_root) / e).is_file()]
+                    walker = [(norm_root, [], files_only)]
+                except OSError:
+                    walker = []
+
+            for dirpath, dirnames, filenames in walker:
+                # Prune hidden/system & excluded subdirs
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if not d.startswith(".")
+                    and d not in ("$RECYCLE.BIN", "System Volume Information", "@eaDir", "#recycle")
+                    and not any(_is_under(os.path.join(dirpath, d), ex) for ex in excluded_paths)
+                ]
+
+                for fname in filenames:
+                    if fname.startswith("."):
+                        continue
+                    full_path = os.path.join(dirpath, fname)
+                    rel = os.path.relpath(full_path, norm_root)
+                    if _matches_ignore(fname, rel, root.ignore_patterns):
+                        continue
+                    if classify_media_type(full_path) is None:
+                        continue
+
+                    seen_paths.add(normalize_path(full_path))
+                    with scan_state.lock:
+                        scan_state.current_path = full_path
+
+                    res = ingest_single_file(
+                        db,
+                        full_path,
+                        volume=vol,
+                        enqueue_if_untagged=enqueue_untagged,
+                        priority=priority,
+                    )
+                    with scan_state.lock:
+                        scan_state.scanned_files += 1
+                        if res.get("cache_hit"):
+                            scan_state.cache_hits += 1
+                        elif res.get("status") == "incomplete":
+                            scan_state.incomplete_files += 1
+                        elif res.get("status") == "indexed":
+                            scan_state.new_contents += 1
+
+            # Reconcile deleted files on THIS ONLINE root only (never touch offline volumes!)
+            existing_locs = (
+                db.query(FileLocation)
+                .filter(FileLocation.volume_id == vol.id, FileLocation.is_deleted == False)
+                .all()
+            )
+            for loc in existing_locs:
+                if not _is_under(loc.file_path, norm_root):
+                    continue
+                if any(_is_under(loc.file_path, ex) for ex in excluded_paths):
+                    continue
+                if not root.scan_subdirs and normalize_path(loc.dir_path) != norm_root:
+                    continue
+                if normalize_path(loc.file_path) not in seen_paths and not Path(loc.file_path).exists():
+                    old_h = loc.content_hash
+                    db.delete(loc)
+                    db.flush()
+                    _mark_orphaned_if_unreferenced(db, old_h)
+                    with scan_state.lock:
+                        scan_state.removed_locations += 1
+            db.commit()
+
+    finally:
+        db.close()
+        with scan_state.lock:
+            scan_state.is_scanning = False
+            scan_state.current_path = ""
+            scan_state.last_finished_at = datetime.now(timezone.utc).isoformat()
+
+    return {"ok": True, "summary": scan_state.snapshot()}
+
+
+def run_orphan_gc(db: Session, force_all: bool = False) -> dict[str, Any]:
+    """
+    Purge MediaContent items whose reference count across ALL volumes (online + offline) is 0
+    and whose orphaned_at exceeds orphan_retention_days (default 30 days).
+    Offline removable drives' records are NEVER orphaned because their FileLocations stay intact.
+    """
+    retention_days = int(get_setting(db, "orphan_retention_days", 30))
+    if retention_days < 0 and not force_all:
+        return {"purged": 0, "message": "自动清理已禁用"}
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    q = db.query(MediaContent).filter(MediaContent.orphaned_at.is_not(None))
+    if not force_all:
+        q = q.filter(MediaContent.orphaned_at <= cutoff)
+
+    candidates = q.all()
+    cache_dir = Path(get_setting(db, "cache_dir"))
+    purged_hashes: list[str] = []
+
+    for mc in candidates:
+        # Double-check zero active references across ALL volumes (online + offline)
+        ref_cnt = (
+            db.query(func.count(FileLocation.id))
+            .filter(FileLocation.content_hash == mc.content_hash, FileLocation.is_deleted == False)
+            .scalar()
+            or 0
+        )
+        if ref_cnt > 0:
+            mc.orphaned_at = None
+            continue
+
+        # Delete thumbnail file
+        if mc.thumb_path:
+            tp = cache_dir / mc.thumb_path
+            try:
+                if tp.exists():
+                    tp.unlink()
+            except OSError:
+                pass
+
+        purged_hashes.append(mc.content_hash)
+        db.delete(mc)
+
+    db.commit()
+    if purged_hashes:
+        vector_store.delete(purged_hashes)
+
+    return {"purged": len(purged_hashes), "retention_days": retention_days}

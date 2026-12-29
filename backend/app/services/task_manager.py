@@ -153,6 +153,17 @@ def prepare_image_payload_for_worker(db: Session, content_hash: str, max_dim: in
     mc = db.get(MediaContent, content_hash)
     if not mc:
         return []
+
+    # Fast path for static images: send the already-generated 512px SSD WebP thumbnail bytes directly!
+    # Avoids reading 10-30MB PNGs from mechanical/NTFS HDD and eliminates NAS CPU resize/re-encode overhead.
+    if mc.media_type == "image" and mc.thumb_path:
+        tp = Path(get_setting(db, "cache_dir")) / mc.thumb_path
+        if tp.exists():
+            try:
+                return [base64.b64encode(tp.read_bytes()).decode("ascii")]
+            except OSError:
+                pass
+
     loc = (
         db.query(FileLocation)
         .filter(FileLocation.content_hash == content_hash, FileLocation.is_deleted == False)

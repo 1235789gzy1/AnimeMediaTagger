@@ -13,7 +13,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, exists, not_, or_
+from sqlalchemy import and_, exists, func, not_, or_
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal, get_db
@@ -122,6 +122,7 @@ def search_gallery(
     scope: str = Query("anime", description="anime | meme | all — isolates AI anime library from meme library"),
     dir_prefix: str = Query(""),
     dir_prefixes: str = Query("", description="Optional newline or || separated directory prefixes (OR)"),
+    exclude_dirs: str = Query("", description="Optional || separated directory prefixes to exclude"),
     rating: str = Query("", description="Comma-separated ratings: general,sensitive,questionable,explicit"),
     media_type: str = Query("", description="image | gif | video"),
     ext: str = Query("", description="Comma-separated file extensions, e.g. png,jpg,mp4"),
@@ -143,7 +144,8 @@ def search_gallery(
     min_duration: float = Query(0.0, ge=0.0),
     max_duration: float = Query(0.0, ge=0.0),
     include_offline: bool = Query(False),
-    sort: str = Query("mtime_desc", description="mtime|res|size|duration|ai|nsfw|name + _desc|_asc"),
+    sort: str = Query("mtime_desc", description="mtime|res|size|duration|ai|nsfw|name + _desc|_asc, or random"),
+    seed: int = Query(0, description="Deterministic random seed when sort=random so pagination never repeats"),
     page: int = Query(1, ge=1),
     page_size: int = Query(48, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -191,6 +193,19 @@ def search_gallery(
         prefs = [p.strip() for p in dir_prefixes.split("||") if p.strip()]
         if prefs:
             query = query.filter(or_(*[FileLocation.dir_path.ilike(f"{p}%") for p in prefs]))
+    if exclude_dirs:
+        ex_list = [p.strip() for p in exclude_dirs.split("||") if p.strip()]
+        if ex_list:
+            ex_clauses = []
+            for ex_p in ex_list:
+                clean_ex = ex_p.rstrip("/\\")
+                ex_clauses.append(
+                    or_(
+                        FileLocation.dir_path.ilike(clean_ex),
+                        FileLocation.dir_path.ilike(f"{clean_ex}{os.sep}%"),
+                    )
+                )
+            query = query.filter(not_(or_(*ex_clauses)))
     if only_with_ocr:
         query = query.filter(MediaContent.ocr_text.is_not(None), MediaContent.ocr_text != "")
     if rating:
@@ -274,23 +289,31 @@ def search_gallery(
 
     total = query.count()
 
-    sort_map = {
-        "mtime_desc": FileLocation.mtime.desc(),
-        "mtime_asc": FileLocation.mtime.asc(),
-        "size_desc": FileLocation.file_size.desc(),
-        "size_asc": FileLocation.file_size.asc(),
-        "res_desc": (MediaContent.width * MediaContent.height).desc(),
-        "res_asc": (MediaContent.width * MediaContent.height).asc(),
-        "duration_desc": MediaContent.duration_sec.desc(),
-        "duration_asc": MediaContent.duration_sec.asc(),
-        "ai_desc": MediaContent.ai_score.desc(),
-        "ai_asc": MediaContent.ai_score.asc(),
-        "nsfw_desc": MediaContent.nsfw_score.desc(),
-        "nsfw_asc": MediaContent.nsfw_score.asc(),
-        "name_asc": FileLocation.filename.asc(),
-        "name_desc": FileLocation.filename.desc(),
-    }
-    query = query.order_by(sort_map.get(sort, FileLocation.mtime.desc()))
+    if sort == "random":
+        if seed > 0:
+            # Deterministic cross-DB (Postgres & SQLite) pseudo-random order so paging never repeats!
+            s_val = int(seed) % 1000003
+            query = query.order_by(((FileLocation.id * 1103515245 + s_val * 12345) % 2147483647).asc())
+        else:
+            query = query.order_by(func.random())
+    else:
+        sort_map = {
+            "mtime_desc": FileLocation.mtime.desc(),
+            "mtime_asc": FileLocation.mtime.asc(),
+            "size_desc": FileLocation.file_size.desc(),
+            "size_asc": FileLocation.file_size.asc(),
+            "res_desc": (MediaContent.width * MediaContent.height).desc(),
+            "res_asc": (MediaContent.width * MediaContent.height).asc(),
+            "duration_desc": MediaContent.duration_sec.desc(),
+            "duration_asc": MediaContent.duration_sec.asc(),
+            "ai_desc": MediaContent.ai_score.desc(),
+            "ai_asc": MediaContent.ai_score.asc(),
+            "nsfw_desc": MediaContent.nsfw_score.desc(),
+            "nsfw_asc": MediaContent.nsfw_score.asc(),
+            "name_asc": FileLocation.filename.asc(),
+            "name_desc": FileLocation.filename.desc(),
+        }
+        query = query.order_by(sort_map.get(sort, FileLocation.mtime.desc()))
 
     rows = query.offset((page - 1) * page_size).limit(page_size).all()
     protected_roots = get_protected_roots(db)

@@ -13,6 +13,10 @@ import {
   Filter,
   ArrowUpDown,
   RotateCcw,
+  Shuffle,
+  LayoutGrid,
+  Columns3,
+  X,
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { authState } from '@/stores/auth'
@@ -34,9 +38,17 @@ const excludeRealPhoto = ref(false)
 const excludeUntagged = ref(false)
 const onlyManualTagged = ref(false)
 
-// Bidirectional Sort (field + asc/desc)
-const sortField = ref<'mtime' | 'res' | 'size' | 'duration' | 'ai' | 'nsfw' | 'name'>('mtime')
+// Bidirectional Sort + Deterministic Random Shuffle
+const sortField = ref<'mtime' | 'res' | 'size' | 'duration' | 'ai' | 'nsfw' | 'name' | 'random'>('mtime')
 const sortDir = ref<'desc' | 'asc'>('desc')
+const randomSeed = ref(Math.floor(Math.random() * 900000) + 10000)
+
+// Layout mode: grid | masonry (waterfall)
+const layoutMode = ref<'grid' | 'masonry'>('grid')
+
+// Excluded folders in gallery search
+const excludeDirs = ref<string[]>([])
+const folderPickerMode = ref<'include' | 'exclude'>('include')
 
 // Advanced Dual-Range & Attribute Filters
 const showAdvanced = ref(false)
@@ -67,6 +79,7 @@ const activeAdvancedCount = computed(() => {
   if (orientation.value) c++
   if (extFilter.value) c++
   if (onlyManualTagged.value) c++
+  if (excludeDirs.value.length > 0) c++
   return c
 })
 
@@ -84,11 +97,28 @@ function resetAdvancedFilters() {
   orientation.value = ''
   extFilter.value = ''
   onlyManualTagged.value = false
+  excludeDirs.value = []
+  search(true)
+}
+
+function triggerRandomShuffle() {
+  sortField.value = 'random'
+  randomSeed.value = Math.floor(Math.random() * 900000) + 10000
   search(true)
 }
 
 const page = ref(1)
 const pageSize = ref(48)
+const jumpPageInput = ref<number | string>(1)
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / Math.max(1, pageSize.value))))
+const remainingPages = computed(() => Math.max(0, totalPages.value - page.value))
+
+function goToPage(target: number) {
+  const clamped = Math.max(1, Math.min(totalPages.value, Math.floor(target || 1)))
+  page.value = clamped
+  jumpPageInput.value = clamped
+  search(false)
+}
 const cardWidth = ref(210)
 
 const total = ref(0)
@@ -151,6 +181,7 @@ async function search(resetPage = false) {
     const res = await api.searchGallery({
       q: queryText.value,
       dir_prefix: dirPrefix.value,
+      exclude_dirs: excludeDirs.value.length > 0 ? excludeDirs.value.join('||') : undefined,
       rating: ratingFilter.value,
       media_type: mediaType.value,
       ext: extFilter.value,
@@ -169,12 +200,14 @@ async function search(resetPage = false) {
       max_size_mb: maxSizeMb.value < SIZE_CAP ? maxSizeMb.value : undefined,
       min_duration: minDuration.value > 0 ? minDuration.value : undefined,
       max_duration: maxDuration.value < DUR_CAP ? maxDuration.value : undefined,
-      sort: `${sortField.value}_${sortDir.value}`,
+      sort: sortField.value === 'random' ? 'random' : `${sortField.value}_${sortDir.value}`,
+      seed: sortField.value === 'random' ? randomSeed.value : undefined,
       page: page.value,
       page_size: pageSize.value,
     })
     total.value = res.total
     items.value = res.items
+    jumpPageInput.value = page.value
     lastBatchIdx.value = null
   } finally {
     loading.value = false
@@ -358,14 +391,23 @@ onMounted(() => {
         </div>
 
         <div class="flex items-center gap-1.5">
-          <input v-model="dirPrefix" class="input w-52 font-mono text-xs" placeholder="按目录前缀筛选..." />
-          <button class="btn-secondary px-2.5" title="选择目录" @click="folderPickerOpen = true">
+          <input v-model="dirPrefix" class="input w-48 font-mono text-xs" placeholder="按目录前缀筛选..." />
+          <button class="btn-secondary px-2.5" title="选择包含目录" @click="folderPickerMode = 'include'; folderPickerOpen = true">
             <FolderOpen class="h-4 w-4" />
           </button>
         </div>
 
         <button class="btn-primary" @click="search(true)">
           <Search class="h-4 w-4" /> 搜索
+        </button>
+
+        <button
+          class="btn-secondary text-xs"
+          :class="sortField === 'random' ? 'border-fuchsia-500/60 bg-fuchsia-950/50 text-fuchsia-200' : ''"
+          title="随机出图（每次点击换一批全新随机顺序，翻页不重复）"
+          @click="triggerRandomShuffle"
+        >
+          <Shuffle class="h-4 w-4 text-fuchsia-400" /> 随机出图
         </button>
       </div>
 
@@ -435,14 +477,36 @@ onMounted(() => {
               <option value="ai">按 AI 评分</option>
               <option value="nsfw">按 NSFW 评分</option>
               <option value="name">按文件名</option>
+              <option value="random">随机顺序</option>
             </select>
             <button
+              v-if="sortField !== 'random'"
               class="btn-secondary py-1 px-2 text-xs whitespace-nowrap"
               :title="sortDir === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
               @click="sortDir = sortDir === 'desc' ? 'asc' : 'desc'; search(true)"
             >
               <ArrowUpDown class="h-3.5 w-3.5" />
               {{ sortDir === 'desc' ? '降序' : '升序' }}
+            </button>
+          </div>
+
+          <!-- Grid / Masonry Waterfall Switcher -->
+          <div class="inline-flex rounded-lg border border-slate-700 bg-surface-950 p-0.5">
+            <button
+              class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+              :class="layoutMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'"
+              title="整齐网格视图"
+              @click="layoutMode = 'grid'"
+            >
+              <LayoutGrid class="h-3.5 w-3.5" /> 网格
+            </button>
+            <button
+              class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+              :class="layoutMode === 'masonry' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'"
+              title="瀑布流视图（保留原图长宽比不裁切）"
+              @click="layoutMode = 'masonry'"
+            >
+              <Columns3 class="h-3.5 w-3.5" /> 瀑布流
             </button>
           </div>
 
@@ -546,6 +610,28 @@ onMounted(() => {
             @change="excludeAi = false; search(true)"
           />
         </div>
+
+        <!-- Exclude Folders in Search -->
+        <div class="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2.5">
+          <span class="text-slate-400 shrink-0">排除文件夹：</span>
+          <button
+            class="btn-secondary py-0.5 text-xs"
+            @click="folderPickerMode = 'exclude'; folderPickerOpen = true"
+          >
+            <FolderOpen class="h-3.5 w-3.5" /> + 添加排除目录
+          </button>
+          <span
+            v-for="(ex, idx) in excludeDirs"
+            :key="ex"
+            class="inline-flex items-center gap-1 rounded-full border border-rose-700/60 bg-rose-950/40 px-2.5 py-0.5 font-mono text-[11px] text-rose-200"
+          >
+            <span>{{ ex }}</span>
+            <button class="hover:text-white" @click="excludeDirs.splice(idx, 1); search(true)">
+              <X class="h-3 w-3" />
+            </button>
+          </span>
+          <span v-if="excludeDirs.length === 0" class="text-[11px] text-slate-500">未设置排除目录</span>
+        </div>
       </div>
 
       <!-- Batch Manual Tagging & Blocking Bar (with Shift+Click Range Select & Prioritized Autocomplete) -->
@@ -633,16 +719,42 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Result Meta -->
-    <div class="flex items-center justify-between text-xs text-slate-400 px-1">
-      <span>共找到 <strong class="text-white">{{ total }}</strong> 个文件（当前第 {{ page }} 页）</span>
-      <div class="flex items-center gap-2">
-        <button class="btn-secondary py-1 text-xs" :disabled="page <= 1" @click="page--; search()">上一页</button>
-        <button class="btn-secondary py-1 text-xs" :disabled="page * pageSize >= total" @click="page++; search()">下一页</button>
+    <!-- Result Meta & Full Pagination Bar -->
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-1">
+      <div class="flex flex-wrap items-center gap-2">
+        <span>
+          共找到 <strong class="text-white">{{ total }}</strong> 个文件 ·
+          第 <strong class="text-indigo-300">{{ page }}</strong> / <strong class="text-white">{{ totalPages }}</strong> 页
+          （剩余 <strong class="text-slate-200">{{ remainingPages }}</strong> 页）
+        </span>
+        <select v-model.number="pageSize" class="input py-0.5 text-xs" @change="search(true)">
+          <option :value="24">24 张/页</option>
+          <option :value="48">48 张/页</option>
+          <option :value="96">96 张/页</option>
+          <option :value="150">150 张/页</option>
+          <option :value="200">200 张/页</option>
+        </select>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button class="btn-secondary py-1 px-2 text-xs" :disabled="page <= 1" @click="goToPage(1)">首页</button>
+        <button class="btn-secondary py-1 px-2.5 text-xs" :disabled="page <= 1" @click="goToPage(page - 1)">上一页</button>
+        <div class="inline-flex items-center gap-1">
+          <input
+            v-model.number="jumpPageInput"
+            type="number"
+            min="1"
+            :max="totalPages"
+            class="input py-0.5 px-2 w-16 text-center text-xs font-mono"
+            @keyup.enter="goToPage(Number(jumpPageInput))"
+          />
+          <button class="btn-secondary py-1 px-2 text-xs" @click="goToPage(Number(jumpPageInput))">跳转</button>
+        </div>
+        <button class="btn-secondary py-1 px-2.5 text-xs" :disabled="page >= totalPages" @click="goToPage(page + 1)">下一页</button>
+        <button class="btn-secondary py-1 px-2 text-xs" :disabled="page >= totalPages" @click="goToPage(totalPages)">末页</button>
       </div>
     </div>
 
-    <!-- Responsive Media Grid -->
+    <!-- Responsive Media Grid / Masonry Waterfall -->
     <div v-if="loading" class="py-20 text-center text-slate-400">加载图库中...</div>
     <div v-else-if="items.length === 0" class="card py-20 text-center space-y-2">
       <div class="text-slate-300 font-medium">暂无匹配的媒体文件</div>
@@ -650,8 +762,12 @@ onMounted(() => {
     </div>
     <div
       v-else
-      class="grid gap-3"
-      :style="{ gridTemplateColumns: `repeat(auto-fill, minmax(${cardWidth}px, 1fr))` }"
+      :class="layoutMode === 'grid' ? 'grid gap-3' : ''"
+      :style="
+        layoutMode === 'grid'
+          ? { gridTemplateColumns: `repeat(auto-fill, minmax(${cardWidth}px, 1fr))` }
+          : { columnWidth: `${cardWidth}px`, columnGap: '12px' }
+      "
     >
       <div
         v-for="(item, idx) in items"
@@ -660,15 +776,20 @@ onMounted(() => {
         :class="[
           selectedHashes.has(item.content_hash) ? 'ring-2 ring-emerald-500' : '',
           batchMode ? 'select-none' : '',
+          layoutMode === 'masonry' ? 'break-inside-avoid mb-3 inline-block w-full' : '',
         ]"
         @click="onCardClick(item, idx, $event)"
       >
-        <div class="relative aspect-[4/5] bg-surface-950 flex items-center justify-center overflow-hidden">
+        <div
+          class="relative bg-surface-950 flex items-center justify-center overflow-hidden"
+          :class="layoutMode === 'grid' ? 'aspect-[4/5]' : ''"
+        >
           <img
             :src="item.thumb_url"
             :alt="item.filename"
             loading="lazy"
-            class="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+            class="w-full transition-transform duration-200 group-hover:scale-105"
+            :class="layoutMode === 'grid' ? 'h-full object-cover' : 'h-auto object-contain'"
           />
           <!-- Top badges -->
           <div class="absolute top-1.5 left-1.5 flex flex-wrap gap-1">
@@ -730,6 +851,24 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- Bottom Pagination Bar -->
+    <div v-if="!loading && totalPages > 1" class="flex flex-wrap items-center justify-center gap-2 pt-2 text-xs text-slate-400">
+      <button class="btn-secondary py-1 px-2 text-xs" :disabled="page <= 1" @click="goToPage(1)">首页</button>
+      <button class="btn-secondary py-1 px-3 text-xs" :disabled="page <= 1" @click="goToPage(page - 1)">上一页</button>
+      <span>第 <strong class="text-indigo-300">{{ page }}</strong> / {{ totalPages }} 页（余 {{ remainingPages }} 页）</span>
+      <input
+        v-model.number="jumpPageInput"
+        type="number"
+        min="1"
+        :max="totalPages"
+        class="input py-0.5 px-2 w-16 text-center text-xs font-mono"
+        @keyup.enter="goToPage(Number(jumpPageInput))"
+      />
+      <button class="btn-secondary py-1 px-2 text-xs" @click="goToPage(Number(jumpPageInput))">跳转</button>
+      <button class="btn-secondary py-1 px-3 text-xs" :disabled="page >= totalPages" @click="goToPage(page + 1)">下一页</button>
+      <button class="btn-secondary py-1 px-2 text-xs" :disabled="page >= totalPages" @click="goToPage(totalPages)">末页</button>
+    </div>
+
     <!-- Modals -->
     <MediaViewerModal
       :item="activeItem"
@@ -744,10 +883,18 @@ onMounted(() => {
     />
     <FolderPickerModal
       :open="folderPickerOpen"
-      :initial-path="dirPrefix"
-      title="选择筛选目录"
+      :initial-path="folderPickerMode === 'include' ? dirPrefix : ''"
+      :title="folderPickerMode === 'include' ? '选择筛选目录' : '选择要排除的目录'"
       @close="folderPickerOpen = false"
-      @select="(p) => { dirPrefix = p; folderPickerOpen = false; search(true) }"
+      @select="(p) => {
+        if (folderPickerMode === 'include') {
+          dirPrefix = p
+        } else if (!excludeDirs.includes(p)) {
+          excludeDirs.push(p)
+        }
+        folderPickerOpen = false
+        search(true)
+      }"
     />
   </div>
 </template>

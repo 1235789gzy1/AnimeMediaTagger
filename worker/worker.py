@@ -55,6 +55,7 @@ def main() -> None:
     parser.add_argument("--worker-id", default=f"gpu-{socket.gethostname().lower()}-{uuid.getnode() & 0xffff:x}")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "directml", "cpu"])
     parser.add_argument("--batch-size", type=int, default=4, help="Max images pulled per batch")
+    parser.add_argument("--gpu-sub-batch", type=int, default=4, help="Max frames fed into GPU at once (4 for 6GB VRAM, 8-16 for 12GB+)")
     parser.add_argument("--throttle-ms", type=int, default=0, help="Sleep ms between tasks to limit GPU usage (e.g. 200)")
     parser.add_argument("--gpu-mem-limit-mb", type=int, default=0, help="CUDA VRAM cap in MB (0 = unlimited)")
     parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent / "models"))
@@ -86,7 +87,7 @@ def main() -> None:
     print(f" 主节点: {server}")
     print(f" 节点名: {args.name} ({args.worker_id})")
     print(f" 设备:   {detected_device} | {gpu_name}")
-    print(f" 限流:   batch={args.batch_size}, throttle={args.throttle_ms}ms, vram_cap={args.gpu_mem_limit_mb}MB")
+    print(f" 限流:   batch={args.batch_size}, gpu_sub_batch={args.gpu_sub_batch}, throttle={args.throttle_ms}ms, vram_cap={args.gpu_mem_limit_mb}MB")
     print("============================================================")
 
     # trust_env=False: never route LAN 192.168.x.x requests through Windows Clash/v2ray system proxy!
@@ -201,7 +202,11 @@ def main() -> None:
 
             for mid, group in by_model.items():
                 try:
-                    outs = engine.infer_batch([imgs for _, imgs in group], model_id=mid)
+                    outs = engine.infer_batch(
+                        [imgs for _, imgs in group],
+                        model_id=mid,
+                        max_gpu_sub_batch=max(1, int(args.gpu_sub_batch)),
+                    )
                     for (task, _), out in zip(group, outs):
                         results.append(
                             {

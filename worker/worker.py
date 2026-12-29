@@ -61,7 +61,17 @@ def main() -> None:
     parser.add_argument("--hf-endpoint", default="https://hf-mirror.com")
     args = parser.parse_args()
 
-    server = args.server.rstrip("/")
+    raw_server = args.server.strip().rstrip("/")
+    if "://" not in raw_server:
+        raw_server = f"http://{raw_server}"
+    # If user only typed an IP/host without port (e.g. 192.168.0.60), default to :8788
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw_server)
+    if parsed.port is None and parsed.scheme == "http" and parsed.hostname:
+        server = f"http://{parsed.hostname}:8788{parsed.path}".rstrip("/")
+    else:
+        server = raw_server
     engine = WorkerInferenceEngine(
         models_dir=args.models_dir,
         device=args.device,

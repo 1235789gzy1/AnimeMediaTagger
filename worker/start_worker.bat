@@ -9,8 +9,8 @@ if exist "..\backend\.venv\Scripts\python.exe" set "PY_EXE=..\backend\.venv\Scri
 set "MODELS_ARG="
 if exist "..\backend\data\models" set "MODELS_ARG=--models-dir ..\backend\data\models"
 
-set /p MASTER_URL=Master URL (default http://192.168.1.100:8788): 
-if "%MASTER_URL%"=="" set MASTER_URL=http://192.168.1.100:8788
+set /p MASTER_URL=Master IP or URL (e.g. 192.168.1.100, default 192.168.1.100:8788): 
+if "%MASTER_URL%"=="" set MASTER_URL=192.168.1.100:8788
 set /p THROTTLE=Throttle sleep ms per image (0=full speed, 200=light load, default 0): 
 if "%THROTTLE%"=="" set THROTTLE=0
 set /p BATCH=Batch size (default 8): 

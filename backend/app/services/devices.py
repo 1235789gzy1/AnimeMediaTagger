@@ -225,6 +225,29 @@ def unmount_external_device(mount_point: str) -> dict[str, Any]:
     return {"ok": True, "mount_point": mount_point}
 
 
+def unmount_all_external_devices() -> list[str]:
+    """
+    Gracefully unmount every active mount under /mnt/amt_external/* on container shutdown/restart
+    so `ntfs-3g` FUSE daemons never linger in uninterruptible D-state holding /dev/sdX locks.
+    """
+    if os.name == "nt" or not EXTERNAL_MOUNT_BASE.is_dir():
+        return []
+    unmounted: list[str] = []
+    for child in EXTERNAL_MOUNT_BASE.iterdir():
+        if not child.is_dir():
+            continue
+        mp = str(child)
+        # Only attempt umount if actually a mountpoint
+        if not os.path.ismount(mp):
+            continue
+        res = subprocess.run(["umount", mp], capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            # Fallback to lazy unmount so shutdown never hangs or leaves stale FUSE locks
+            subprocess.run(["umount", "-lf", mp], capture_output=True, text=True, timeout=10)
+        unmounted.append(mp)
+    return unmounted
+
+
 def browse_directory(path_str: str = "") -> dict[str, Any]:
     """Cross-platform directory browser for Web UI folder picker (shows NTFS volume labels!)."""
     if not path_str:

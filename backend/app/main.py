@@ -83,6 +83,14 @@ async def lifespan(_app: FastAPI):
     finally:
         task_manager.stop()
         watcher_manager.stop()
+        try:
+            from .services.devices import unmount_all_external_devices
+
+            unmounted = unmount_all_external_devices()
+            if unmounted:
+                logging.getLogger(__name__).info("Gracefully unmounted external devices on shutdown: %s", unmounted)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed to unmount external devices on shutdown: %s", exc)
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

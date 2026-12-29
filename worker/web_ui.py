@@ -158,6 +158,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="controls">
+      <div class="ctrl" style="grid-column: 1 / -1;">
+        <label>主节点 IP / 地址 (master_url，支持只填 IP 自动补全 :8788，保存后持久化到本地)</label>
+        <input id="inServer" type="text" placeholder="如 192.168.0.60 或 http://192.168.1.5:8788" />
+        <div class="sub">修改后会自动保存到 worker_config.json 并立即重连新主节点，下次一键启动直接复用</div>
+      </div>
       <div class="ctrl">
         <label>网络拉取批量 (batch_size: 1~64)</label>
         <input id="inBatch" type="number" min="1" max="64" value="16" />
@@ -327,6 +332,7 @@ async function poll() {
     }
 
     if (!initialized) {
+      document.getElementById('inServer').value = w.server || '';
       document.getElementById('inBatch').value = w.batch_size ?? 16;
       document.getElementById('inSubBatch').value = w.gpu_sub_batch ?? 4;
       document.getElementById('inThrottle').value = w.throttle_ms ?? 0;
@@ -341,6 +347,7 @@ async function poll() {
 
 async function saveParams() {
   const payload = {
+    server: (document.getElementById('inServer').value || '').trim(),
     batch_size: Number(document.getElementById('inBatch').value || 16),
     gpu_sub_batch: Number(document.getElementById('inSubBatch').value || 4),
     throttle_ms: Number(document.getElementById('inThrottle').value || 0),
@@ -352,7 +359,7 @@ async function saveParams() {
     body: JSON.stringify(payload),
   });
   const t = document.getElementById('toast');
-  t.textContent = '✓ 参数已保存，下一批任务立即生效';
+  t.textContent = '✓ 已保存到本地配置并立即生效';
   setTimeout(() => { t.textContent = ''; }, 2500);
   poll();
 }
@@ -430,6 +437,8 @@ def start_worker_web_server(
                     self._send_json({"error": "invalid json"}, 400)
                     return
                 with lock:
+                    if "server" in patch and str(patch["server"]).strip():
+                        state["server"] = str(patch["server"]).strip()
                     if "batch_size" in patch:
                         state["batch_size"] = max(1, min(64, int(patch["batch_size"])))
                     if "gpu_sub_batch" in patch:

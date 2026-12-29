@@ -12,6 +12,7 @@ import base64
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 import queue
 import socket
 import subprocess
@@ -19,12 +20,52 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from PIL import Image
 
 from inference_engine import WorkerInferenceEngine
 from web_ui import query_nvidia_gpu_stats, start_worker_web_server
+
+CONFIG_PATH = Path(__file__).resolve().parent / "worker_config.json"
+
+
+def normalize_server_url(raw: str) -> str:
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        return "http://127.0.0.1:8788"
+    if "://" not in s:
+        s = f"http://{s}"
+    parsed = urlparse(s)
+    if parsed.port is None and parsed.scheme == "http" and parsed.hostname:
+        return f"http://{parsed.hostname}:8788{parsed.path}".rstrip("/")
+    return s
+
+
+def load_local_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception as exc:
+            print(f"[Worker] 读取本地配置失败 ({exc})，将使用默认值")
+    return {}
+
+
+def save_local_config(state: dict) -> None:
+    try:
+        payload = {
+            "server": state.get("server", "http://127.0.0.1:8788"),
+            "batch_size": int(state.get("batch_size", 16)),
+            "gpu_sub_batch": int(state.get("gpu_sub_batch", 4)),
+            "throttle_ms": int(state.get("throttle_ms", 0)),
+            "temp_limit_c": int(state.get("temp_limit_c", 0)),
+        }
+        CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"[Worker] 保存本地配置失败: {exc}")
 
 
 def detect_gpu_name() -> str:
@@ -52,31 +93,29 @@ def decode_frames(frames_b64: list[str]) -> list[Image.Image]:
 
 
 def main() -> None:
+    saved_cfg = load_local_config()
     parser = argparse.ArgumentParser(description="AnimeMediaTagger LAN GPU Worker")
-    parser.add_argument("--server", required=True, help="TrueNAS Master URL, e.g. http://192.168.1.100:8765")
+    parser.add_argument("--server", default=None, help="TrueNAS Master IP or URL, e.g. 192.168.0.60 or http://192.168.1.5:8788")
     parser.add_argument("--name", default=socket.gethostname(), help="Display name in Web UI")
     parser.add_argument("--worker-id", default=f"gpu-{socket.gethostname().lower()}-{uuid.getnode() & 0xffff:x}")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "directml", "cpu"])
-    parser.add_argument("--batch-size", type=int, default=4, help="Max images pulled per batch")
-    parser.add_argument("--gpu-sub-batch", type=int, default=4, help="Max frames fed into GPU at once (4 for 6GB VRAM, 8-16 for 12GB+)")
-    parser.add_argument("--throttle-ms", type=int, default=0, help="Sleep ms between tasks to limit GPU usage (e.g. 200)")
+    parser.add_argument("--batch-size", type=int, default=None, help="Max images pulled per batch")
+    parser.add_argument("--gpu-sub-batch", type=int, default=None, help="Max frames fed into GPU at once (4 for 6GB VRAM, 8-16 for 12GB+)")
+    parser.add_argument("--throttle-ms", type=int, default=None, help="Sleep ms between tasks to limit GPU usage (e.g. 200)")
+    parser.add_argument("--temp-limit", type=int, default=None, help="Auto-cooldown GPU temperature threshold in C (0=off)")
     parser.add_argument("--gpu-mem-limit-mb", type=int, default=0, help="CUDA VRAM cap in MB (0 = unlimited)")
     parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent / "models"))
     parser.add_argument("--hf-endpoint", default="https://hf-mirror.com")
     parser.add_argument("--web-port", type=int, default=8790, help="Local Web dashboard port (0 to disable)")
     args = parser.parse_args()
 
-    raw_server = args.server.strip().rstrip("/")
-    if "://" not in raw_server:
-        raw_server = f"http://{raw_server}"
-    # If user only typed an IP/host without port (e.g. 192.168.0.60), default to :8788
-    from urllib.parse import urlparse
+    raw_server = args.server if args.server is not None else saved_cfg.get("server", "192.168.1.100:8788")
+    server = normalize_server_url(raw_server)
+    init_batch = max(1, int(args.batch_size if args.batch_size is not None else saved_cfg.get("batch_size", 16)))
+    init_sub_batch = max(1, int(args.gpu_sub_batch if args.gpu_sub_batch is not None else saved_cfg.get("gpu_sub_batch", 4)))
+    init_throttle = max(0, int(args.throttle_ms if args.throttle_ms is not None else saved_cfg.get("throttle_ms", 0)))
+    init_temp_limit = max(0, int(args.temp_limit if args.temp_limit is not None else saved_cfg.get("temp_limit_c", 0)))
 
-    parsed = urlparse(raw_server)
-    if parsed.port is None and parsed.scheme == "http" and parsed.hostname:
-        server = f"http://{parsed.hostname}:8788{parsed.path}".rstrip("/")
-    else:
-        server = raw_server
     engine = WorkerInferenceEngine(
         models_dir=args.models_dir,
         device=args.device,
@@ -91,9 +130,10 @@ def main() -> None:
     print(f" 主节点: {server}")
     print(f" 节点名: {args.name} ({args.worker_id})")
     print(f" 设备:   {detected_device} | {gpu_name}")
-    print(f" 限流:   batch={args.batch_size}, gpu_sub_batch={args.gpu_sub_batch}, throttle={args.throttle_ms}ms, vram_cap={args.gpu_mem_limit_mb}MB")
+    print(f" 限流:   batch={init_batch}, gpu_sub_batch={init_sub_batch}, throttle={init_throttle}ms, temp_limit={init_temp_limit}C")
+    print(f" 配置文件: {CONFIG_PATH}")
     if args.web_port > 0:
-        print(f" 监控台: http://127.0.0.1:{args.web_port}")
+        print(f" 监控台: http://127.0.0.1:{args.web_port}  (可直接在网页修改主节点 IP 与参数)")
     print("============================================================")
 
     state_lock = threading.Lock()
@@ -106,17 +146,61 @@ def main() -> None:
         "state": "connecting",
         "paused": False,
         "thermal_throttling": False,
-        "batch_size": max(1, int(args.batch_size)),
-        "gpu_sub_batch": max(1, int(args.gpu_sub_batch)),
-        "throttle_ms": max(0, int(args.throttle_ms)),
-        "temp_limit_c": 0,
+        "batch_size": init_batch,
+        "gpu_sub_batch": init_sub_batch,
+        "throttle_ms": init_throttle,
+        "temp_limit_c": init_temp_limit,
         "speed_ips": 0.0,
         "processed_total": 0,
         "last_model": "",
         "last_batch_sec": 0.0,
     }
+    save_local_config(web_state)
+
+    def _get_server() -> str:
+        with state_lock:
+            return str(web_state["server"])
+
+    def _register_once(http_client: httpx.Client) -> dict | None:
+        cur_srv = _get_server()
+        with state_lock:
+            cur_b = int(web_state["batch_size"])
+            cur_th = int(web_state["throttle_ms"])
+        r = http_client.post(
+            f"{cur_srv}/api/workers/register",
+            json={
+                "worker_id": args.worker_id,
+                "name": args.name,
+                "hostname": socket.gethostname(),
+                "device_type": detected_device,
+                "gpu_name": gpu_name,
+                "max_batch_size": cur_b,
+                "throttle_ms": cur_th,
+                "max_concurrency": 1,
+            },
+        )
+        r.raise_for_status()
+        return r.json().get("control") or {}
+
     def _push_local_config_to_master(patch: dict) -> None:
-        """Bidirectional sync: when user edits params in Worker Web UI (:8790), push to NAS Master immediately."""
+        """Persist to worker_config.json and push changes to NAS Master immediately."""
+        with state_lock:
+            if "server" in patch and str(patch["server"]).strip():
+                web_state["server"] = normalize_server_url(str(patch["server"]))
+            snap = dict(web_state)
+        save_local_config(snap)
+
+        cur_srv = snap["server"]
+        if "server" in patch:
+            print(f"[Worker] 主节点地址已更新为: {cur_srv}，正在重新注册...")
+            try:
+                with httpx.Client(timeout=10.0, trust_env=False) as c:
+                    _register_once(c)
+                    print(f"[Worker] 已成功连接到新主节点: {cur_srv}")
+            except Exception as exc:
+                print(f"[Worker] 连接新主节点失败 ({exc})，将在后台自动重试")
+            return
+
         body: dict = {}
         if "batch_size" in patch:
             body["max_batch_size"] = max(1, min(64, int(patch["batch_size"])))
@@ -128,7 +212,7 @@ def main() -> None:
             return
         try:
             with httpx.Client(timeout=10.0, trust_env=False) as c:
-                c.patch(f"{server}/api/workers/{args.worker_id}/control", json=body)
+                c.patch(f"{cur_srv}/api/workers/{args.worker_id}/control", json=body)
         except Exception as exc:
             print(f"[Worker] 同步参数到主节点失败: {exc}")
 
@@ -147,34 +231,22 @@ def main() -> None:
     # trust_env=False: never route LAN 192.168.x.x requests through Windows Clash/v2ray system proxy!
     client = httpx.Client(timeout=120.0, trust_env=False)
 
-    # Register loop until master is reachable
+    # Register loop until master is reachable (always reads live web_state["server"] so Web UI IP edits take effect!)
     control = {
         "paused": False,
-        "max_batch_size": args.batch_size,
-        "throttle_ms": args.throttle_ms,
+        "max_batch_size": init_batch,
+        "throttle_ms": init_throttle,
         "max_concurrency": 1,
     }
     while True:
         try:
-            r = client.post(
-                f"{server}/api/workers/register",
-                json={
-                    "worker_id": args.worker_id,
-                    "name": args.name,
-                    "hostname": socket.gethostname(),
-                    "device_type": detected_device,
-                    "gpu_name": gpu_name,
-                    "max_batch_size": args.batch_size,
-                    "throttle_ms": args.throttle_ms,
-                    "max_concurrency": 1,
-                },
-            )
-            r.raise_for_status()
-            control.update(r.json().get("control") or {})
-            print("[Worker] 已成功注册到主节点，开始监听任务队列...")
+            remote_ctrl = _register_once(client)
+            if remote_ctrl:
+                control.update(remote_ctrl)
+            print(f"[Worker] 已成功注册到主节点 ({_get_server()})，开始监听任务队列...")
             break
         except Exception as exc:
-            print(f"[Worker] 连接主节点失败 ({exc})，5 秒后重试...")
+            print(f"[Worker] 连接主节点 {_get_server()} 失败 ({exc})，5 秒后重试（可在监控台修改主节点 IP）...")
             time.sleep(5)
 
     # Dual-thread async prefetch + async submit pipeline so GPU never sits idle waiting for network I/O!
@@ -197,7 +269,7 @@ def main() -> None:
                     continue
                 try:
                     pull_resp = pull_client.post(
-                        f"{server}/api/workers/pull",
+                        f"{_get_server()}/api/workers/pull",
                         json={"worker_id": args.worker_id, "batch_size": cur_batch_sz},
                     )
                     if pull_resp.status_code != 200:
@@ -236,7 +308,7 @@ def main() -> None:
                     continue
                 try:
                     sub = sub_client.post(
-                        f"{server}/api/workers/submit",
+                        f"{_get_server()}/api/workers/submit",
                         json={"worker_id": args.worker_id, "results": results},
                     )
                     sub.raise_for_status()
@@ -259,7 +331,7 @@ def main() -> None:
             if now - last_hb >= 10.0:
                 try:
                     hb = client.post(
-                        f"{server}/api/workers/heartbeat",
+                        f"{_get_server()}/api/workers/heartbeat",
                         json={
                             "worker_id": args.worker_id,
                             "current_speed_ips": recent_speed,

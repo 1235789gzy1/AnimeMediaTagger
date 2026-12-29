@@ -16,3 +16,5 @@ worker/models/
 *.db-shm
 .DS_Store
 Thumbs.db
+
+worker/worker_config.json

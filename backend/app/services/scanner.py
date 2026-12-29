@@ -466,12 +466,59 @@ def run_scan_roots(
     return {"ok": True, "summary": scan_state.snapshot()}
 
 
+def prune_untracked_locations(db: Session, target_prefix: str | None = None) -> int:
+    """
+    Remove FileLocation rows that are no longer covered by any active included ScanRoot,
+    and immediately mark their unreferenced MediaContent rows as orphaned so GC can reclaim them.
+    """
+    active_roots = [
+        normalize_path(r.path).rstrip("/")
+        for r in db.query(ScanRoot).filter(ScanRoot.included == True).all()
+    ]
+
+    def _is_covered(file_path: str) -> bool:
+        fp = normalize_path(file_path)
+        for rp in active_roots:
+            if fp == rp or fp.startswith(rp + "/"):
+                return True
+        return False
+
+    q = db.query(FileLocation).filter(FileLocation.is_deleted == False)
+    if target_prefix:
+        norm_prefix = normalize_path(target_prefix).rstrip("/")
+        candidates = [
+            loc
+            for loc in q.all()
+            if normalize_path(loc.file_path) == norm_prefix
+            or normalize_path(loc.file_path).startswith(norm_prefix + "/")
+        ]
+    else:
+        candidates = q.all()
+
+    affected_hashes: set[str] = set()
+    removed = 0
+    for loc in candidates:
+        if not _is_covered(loc.file_path):
+            affected_hashes.add(loc.content_hash)
+            db.delete(loc)
+            removed += 1
+
+    if removed > 0:
+        db.flush()
+        _mark_orphaned_if_unreferenced(db, affected_hashes)
+        db.commit()
+    return removed
+
+
 def run_orphan_gc(db: Session, force_all: bool = False) -> dict[str, Any]:
     """
     Purge MediaContent items whose reference count across ALL volumes (online + offline) is 0
     and whose orphaned_at exceeds orphan_retention_days (default 30 days).
     Offline removable drives' records are NEVER orphaned because their FileLocations stay intact.
     """
+    if force_all:
+        prune_untracked_locations(db)
+
     retention_days = int(get_setting(db, "orphan_retention_days", 30))
     if retention_days < 0 and not force_all:
         return {"purged": 0, "message": "自动清理已禁用"}

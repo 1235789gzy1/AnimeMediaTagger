@@ -13,7 +13,7 @@ from ..services.dedup import is_path_protected
 from ..services.devices import browse_directory, list_block_devices, mount_external_device, unmount_external_device
 from ..services.ocr import ocr_engine
 from ..services.runtime_settings import get_setting
-from ..services.scanner import ingest_single_file, normalize_path, refresh_volume_online_status, run_scan_roots, scan_state
+from ..services.scanner import ingest_single_file, normalize_path, prune_untracked_locations, refresh_volume_online_status, run_scan_roots, scan_state
 from ..services.watcher import watcher_manager
 
 router = APIRouter(prefix="/api/scan", tags=["scan_and_devices"])
@@ -113,10 +113,12 @@ def delete_scan_root(root_id: int, db: Session = Depends(get_db)):
     root = db.get(ScanRoot, root_id)
     if not root:
         raise HTTPException(404, "扫描目录不存在")
+    removed_path = root.path
     db.delete(root)
     db.commit()
+    removed_locs = prune_untracked_locations(db, target_prefix=removed_path)
     watcher_manager.reload_watches()
-    return {"ok": True}
+    return {"ok": True, "removed_locations": removed_locs}
 
 
 @router.delete("/volumes/{volume_id}", dependencies=[Depends(require_admin)])

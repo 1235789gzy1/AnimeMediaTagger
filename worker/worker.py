@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ import httpx
 from PIL import Image
 
 from inference_engine import WorkerInferenceEngine
+from web_ui import query_nvidia_gpu_stats, start_worker_web_server
 
 
 def detect_gpu_name() -> str:
@@ -60,6 +62,7 @@ def main() -> None:
     parser.add_argument("--gpu-mem-limit-mb", type=int, default=0, help="CUDA VRAM cap in MB (0 = unlimited)")
     parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent / "models"))
     parser.add_argument("--hf-endpoint", default="https://hf-mirror.com")
+    parser.add_argument("--web-port", type=int, default=8790, help="Local Web dashboard port (0 to disable)")
     args = parser.parse_args()
 
     raw_server = args.server.strip().rstrip("/")
@@ -88,7 +91,34 @@ def main() -> None:
     print(f" 节点名: {args.name} ({args.worker_id})")
     print(f" 设备:   {detected_device} | {gpu_name}")
     print(f" 限流:   batch={args.batch_size}, gpu_sub_batch={args.gpu_sub_batch}, throttle={args.throttle_ms}ms, vram_cap={args.gpu_mem_limit_mb}MB")
+    if args.web_port > 0:
+        print(f" 监控台: http://127.0.0.1:{args.web_port}")
     print("============================================================")
+
+    state_lock = threading.Lock()
+    web_state = {
+        "server": server,
+        "name": args.name,
+        "worker_id": args.worker_id,
+        "device": detected_device,
+        "gpu_name": gpu_name,
+        "state": "connecting",
+        "paused": False,
+        "thermal_throttling": False,
+        "batch_size": max(1, int(args.batch_size)),
+        "gpu_sub_batch": max(1, int(args.gpu_sub_batch)),
+        "throttle_ms": max(0, int(args.throttle_ms)),
+        "temp_limit_c": 0,
+        "speed_ips": 0.0,
+        "processed_total": 0,
+        "last_model": "",
+        "last_batch_sec": 0.0,
+    }
+    if args.web_port > 0:
+        try:
+            start_worker_web_server(web_state, state_lock, host="0.0.0.0", port=args.web_port)
+        except OSError as exc:
+            print(f"[Worker] 监控台端口 {args.web_port} 占用 ({exc})，已跳过 Web 监控台")
 
     # trust_env=False: never route LAN 192.168.x.x requests through Windows Clash/v2ray system proxy!
     client = httpx.Client(timeout=120.0, trust_env=False)
@@ -145,12 +175,33 @@ def main() -> None:
                     print(f"[Worker] 心跳失败: {exc}")
                 last_hb = now
 
-            if control.get("paused"):
-                time.sleep(2.0)
+            with state_lock:
+                local_paused = bool(web_state["paused"])
+                cur_batch_sz = int(web_state["batch_size"])
+                cur_sub_batch = int(web_state["gpu_sub_batch"])
+                cur_throttle = int(web_state["throttle_ms"])
+                cur_temp_limit = int(web_state["temp_limit_c"])
+
+            if control.get("paused") or local_paused:
+                with state_lock:
+                    web_state["state"] = "paused"
+                    web_state["speed_ips"] = 0.0
+                time.sleep(1.5)
                 continue
 
+            # Optional thermal protection for laptop GPUs
+            if cur_temp_limit > 0:
+                gstat = query_nvidia_gpu_stats()
+                if gstat.get("available") and (gstat.get("temp_c") or 0) >= cur_temp_limit:
+                    with state_lock:
+                        web_state["thermal_throttling"] = True
+                    time.sleep(3.0)
+                    continue
+                with state_lock:
+                    web_state["thermal_throttling"] = False
+
             try:
-                batch_sz = int(control.get("max_batch_size") or args.batch_size)
+                batch_sz = cur_batch_sz
                 pull_resp = client.post(
                     f"{server}/api/workers/pull",
                     json={"worker_id": args.worker_id, "batch_size": batch_sz},
@@ -160,7 +211,7 @@ def main() -> None:
                     continue
                 payload = pull_resp.json()
                 tasks = payload.get("tasks") or []
-                throttle_ms = int(payload.get("throttle_ms") or control.get("throttle_ms") or args.throttle_ms)
+                throttle_ms = max(cur_throttle, int(payload.get("throttle_ms") or control.get("throttle_ms") or 0))
             except Exception as exc:
                 print(f"[Worker] 拉取任务异常: {exc}")
                 time.sleep(3.0)
@@ -168,8 +219,14 @@ def main() -> None:
 
             if not tasks:
                 recent_speed = 0.0
+                with state_lock:
+                    web_state["state"] = "idle"
+                    web_state["speed_ips"] = 0.0
                 time.sleep(2.0)
                 continue
+
+            with state_lock:
+                web_state["state"] = "running"
 
             t0 = time.monotonic()
             results = []
@@ -205,7 +262,7 @@ def main() -> None:
                     outs = engine.infer_batch(
                         [imgs for _, imgs in group],
                         model_id=mid,
-                        max_gpu_sub_batch=max(1, int(args.gpu_sub_batch)),
+                        max_gpu_sub_batch=max(1, cur_sub_batch),
                     )
                     for (task, _), out in zip(group, outs):
                         results.append(
@@ -254,6 +311,12 @@ def main() -> None:
 
             elapsed = max(0.01, time.monotonic() - t0)
             recent_speed = len(results) / elapsed
+            with state_lock:
+                web_state["speed_ips"] = round(recent_speed, 2)
+                web_state["processed_total"] += len(results)
+                web_state["last_batch_sec"] = round(elapsed, 2)
+                if by_model:
+                    web_state["last_model"] = next(iter(by_model.keys()))
 
             try:
                 sub = client.post(

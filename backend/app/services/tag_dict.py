@@ -15,11 +15,48 @@ logger = logging.getLogger(__name__)
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 BUILTIN_FULL_GZ = DATA_DIR / "danbooru_zh_builtin.csv.gz"
 BUILTIN_FALLBACK_JSON = DATA_DIR / "zh_tags_builtin.json"
+CHAR_PINYIN_GZ = DATA_DIR / "char_pinyin.json.gz"
 
 # Fast in-memory index loaded once at startup:
 # tag_en -> (alias_zh, category, synonyms_zh)
 _BUILTIN_MAP: dict[str, tuple[str, str, str]] = {}
+# tag_en -> (full_pinyin_concat, initials_concat)
+_BUILTIN_PINYIN: dict[str, tuple[str, str]] = {}
+_CHAR_PINYIN: dict[str, str] = {}
 _BUILTIN_LOADED = False
+
+
+def _to_pinyin_pair(text: str) -> tuple[str, str]:
+    """Convert Chinese text to (full_pinyin, initials) using zero-dep char table."""
+    if not text or not _CHAR_PINYIN:
+        return ("", "")
+    full_parts: list[str] = []
+    init_parts: list[str] = []
+    for ch in text:
+        py = _CHAR_PINYIN.get(ch)
+        if py:
+            full_parts.append(py)
+            init_parts.append(py[0])
+        elif ch.isascii() and ch.isalnum():
+            c = ch.lower()
+            full_parts.append(c)
+            init_parts.append(c)
+    return ("".join(full_parts), "".join(init_parts))
+
+
+def _pinyin_matches(query_py: str, text: str) -> bool:
+    """Check if ASCII pinyin query matches Chinese text's full pinyin or initials."""
+    if not query_py or not text or not _CHAR_PINYIN:
+        return False
+    full_py, init_py = _to_pinyin_pair(text)
+    if not full_py:
+        return False
+    return query_py in full_py or (len(query_py) >= 2 and query_py in init_py)
+
+
+def _is_pinyin_query(term: str) -> bool:
+    s = term.replace(" ", "").replace("_", "")
+    return len(s) >= 2 and s.isascii() and s.isalpha()
 
 
 def _ensure_builtin_loaded() -> None:
@@ -27,6 +64,16 @@ def _ensure_builtin_loaded() -> None:
     if _BUILTIN_LOADED:
         return
     _BUILTIN_LOADED = True
+
+    if CHAR_PINYIN_GZ.exists():
+        try:
+            with gzip.open(CHAR_PINYIN_GZ, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    _CHAR_PINYIN.update(data)
+            logger.info("Loaded %d CJK pinyin entries into memory.", len(_CHAR_PINYIN))
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", CHAR_PINYIN_GZ, exc)
 
     if BUILTIN_FULL_GZ.exists():
         try:
@@ -60,6 +107,18 @@ def _ensure_builtin_loaded() -> None:
                         _BUILTIN_MAP[t_en] = (old_zh, old_cat, merged_syn)
         except Exception as exc:
             logger.warning("Failed to merge %s: %s", BUILTIN_FALLBACK_JSON, exc)
+
+    # Pre-index pinyin for all built-in Chinese tags so pinyin autocomplete is O(N) string scan (~3ms)
+    if _CHAR_PINYIN:
+        for t_en, (zh, _cat, syns) in _BUILTIN_MAP.items():
+            full_py, init_py = _to_pinyin_pair(zh)
+            if syns:
+                syn_full, syn_init = _to_pinyin_pair(syns.replace("|", " "))
+                if syn_full:
+                    full_py = f"{full_py}|{syn_full}" if full_py else syn_full
+                    init_py = f"{init_py}|{syn_init}" if init_py else syn_init
+            if full_py:
+                _BUILTIN_PINYIN[t_en] = (full_py, init_py)
 
 
 def seed_builtin_tag_aliases(_db: Session) -> int:
@@ -113,7 +172,8 @@ def resolve_query_token_to_en_tags(db: Session, token: str) -> list[str]:
     for (t_en,) in custom_rows:
         resolved.append(t_en)
 
-    # 2. Exact built-in zh/synonym matches, then substring matches
+    # 2. Exact built-in zh/synonym matches, then substring/pinyin matches
+    py_q = low.replace("_", "") if _is_pinyin_query(tok) else ""
     exact_hits: list[str] = []
     sub_hits: list[str] = []
     for t_en, (zh, _cat, syns) in _BUILTIN_MAP.items():
@@ -122,6 +182,13 @@ def resolve_query_token_to_en_tags(db: Session, token: str) -> list[str]:
         elif tok in zh or (syns and tok in syns) or (len(low) >= 3 and low in t_en):
             if len(sub_hits) < 25:
                 sub_hits.append(t_en)
+        elif py_q:
+            py_pair = _BUILTIN_PINYIN.get(t_en)
+            if py_pair and (py_q == py_pair[0] or py_q == py_pair[1]):
+                exact_hits.append(t_en)
+            elif py_pair and (py_q in py_pair[0] or (len(py_q) >= 2 and py_q in py_pair[1])):
+                if len(sub_hits) < 25:
+                    sub_hits.append(t_en)
 
     resolved.extend(exact_hits)
     if not exact_hits:
@@ -146,6 +213,7 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
     _ensure_builtin_loaded()
     term = q.strip()
     low = term.lower().replace(" ", "_")
+    py_q = low.replace("_", "") if _is_pinyin_query(term) else ""
     cand_en = set(resolve_query_token_to_en_tags(db, term)) if term else set()
 
     results: list[dict] = []
@@ -158,11 +226,17 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
             return True
         if zh and term.lower() in zh.lower():
             return True
+        if py_q and zh and _pinyin_matches(py_q, zh):
+            return True
         hit = _BUILTIN_MAP.get(t_en)
         if hit:
             b_zh, _b_cat, b_syn = hit
             if term in b_zh or (b_syn and term in b_syn):
                 return True
+            if py_q:
+                py_pair = _BUILTIN_PINYIN.get(t_en)
+                if py_pair and (py_q in py_pair[0] or py_q in py_pair[1]):
+                    return True
         return False
 
     # ---------------- TIER 1: User-created tags (HIGHEST PRIORITY!) ----------------
@@ -262,9 +336,10 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
             hit = _BUILTIN_MAP.get(tn)
             zh = hit[0] if hit else None
             syns = hit[2] if hit else ""
-            if tn == low or tn.startswith(low) or (zh and (zh == term or zh.startswith(term))):
+            py_pair = _BUILTIN_PINYIN.get(tn) if py_q else None
+            if tn == low or tn.startswith(low) or (zh and (zh == term or zh.startswith(term))) or (py_pair and (py_pair[0].startswith(py_q) or py_pair[1] == py_q)):
                 exact_m.append((tn, cat, zh))
-            elif low in tn or (zh and term in zh) or (syns and term in syns):
+            elif low in tn or (zh and term in zh) or (syns and term in syns) or (py_pair and (py_q in py_pair[0] or py_q in py_pair[1])):
                 if len(sub_m) < limit * 2:
                     sub_m.append((tn, cat, zh))
 
@@ -291,7 +366,8 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
                 break
             if tn in seen:
                 continue
-            if term in zh or (syns and term in syns) or low in tn:
+            py_pair = _BUILTIN_PINYIN.get(tn) if py_q else None
+            if term in zh or (syns and term in syns) or low in tn or (py_pair and (py_q in py_pair[0] or py_q in py_pair[1])):
                 seen.add(tn)
                 results.append(
                     {

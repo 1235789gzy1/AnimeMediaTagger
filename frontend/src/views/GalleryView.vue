@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Search,
   FolderOpen,
@@ -16,6 +16,7 @@ import {
   Shuffle,
   LayoutGrid,
   Columns3,
+  Infinity as InfinityIcon,
   X,
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
@@ -30,6 +31,8 @@ const isAdmin = computed(() => !authState.authEnabled || authState.authenticated
 const queryText = ref('')
 const suggestions = ref<{ tag_en: string; alias_zh?: string; category: string; count: number }[]>([])
 const showSuggestions = ref(false)
+const activeSuggestionIdx = ref(-1)
+const isComposing = ref(false)
 const dirPrefix = ref('')
 const ratingFilter = ref('')
 const mediaType = ref('')
@@ -45,6 +48,12 @@ const randomSeed = ref(Math.floor(Math.random() * 900000) + 10000)
 
 // Layout mode: grid | masonry (waterfall)
 const layoutMode = ref<'grid' | 'masonry'>('grid')
+// Pagination vs Infinite Scroll (流式加载)
+const infiniteScroll = ref(false)
+const loadingMore = ref(false)
+const hasMore = computed(() => items.value.length < total.value)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let sentinelObserver: IntersectionObserver | null = null
 
 // Excluded folders in gallery search
 const excludeDirs = ref<string[]>([])
@@ -173,10 +182,15 @@ async function loadSettings() {
   }
 }
 
-async function search(resetPage = false) {
+async function search(resetPage = false, append = false) {
   if (resetPage) page.value = 1
-  loading.value = true
-  showSuggestions.value = false
+  if (append) {
+    if (loadingMore.value || loading.value || !hasMore.value) return
+    loadingMore.value = true
+  } else {
+    loading.value = true
+    showSuggestions.value = false
+  }
   try {
     const res = await api.searchGallery({
       q: queryText.value,
@@ -206,12 +220,31 @@ async function search(resetPage = false) {
       page_size: pageSize.value,
     })
     total.value = res.total
-    items.value = res.items
+    if (append) {
+      const existingIds = new Set(items.value.map((x: MediaItem) => x.location_id))
+      const fresh = res.items.filter((x: MediaItem) => !existingIds.has(x.location_id))
+      items.value = [...items.value, ...fresh]
+    } else {
+      items.value = res.items
+      lastBatchIdx.value = null
+    }
     jumpPageInput.value = page.value
-    lastBatchIdx.value = null
   } finally {
     loading.value = false
+    loadingMore.value = false
   }
+}
+
+async function loadNextInfinitePage() {
+  if (!infiniteScroll.value || loading.value || loadingMore.value || !hasMore.value) return
+  page.value += 1
+  await search(false, true)
+}
+
+function toggleInfiniteScroll(enable: boolean) {
+  if (infiniteScroll.value === enable) return
+  infiniteScroll.value = enable
+  search(true)
 }
 
 async function onViewerBoundary(dir: -1 | 1) {
@@ -226,12 +259,28 @@ async function onViewerBoundary(dir: -1 | 1) {
 }
 
 let acTimer: number | undefined
+let autoSearchTimer: number | undefined
+
+function scheduleAutoSearch(delayMs = 700) {
+  clearTimeout(autoSearchTimer)
+  autoSearchTimer = window.setTimeout(() => {
+    if (!isComposing.value) {
+      search(true)
+    }
+  }, delayMs)
+}
+
 watch(queryText, (val) => {
   clearTimeout(acTimer)
+  activeSuggestionIdx.value = -1
+  if (!isComposing.value) {
+    scheduleAutoSearch(700)
+  }
   const parts = val.trim().split(/\s+/)
   const last = parts[parts.length - 1]?.replace(/^-/, '') || ''
   if (!last) {
     suggestions.value = []
+    showSuggestions.value = false
     return
   }
   acTimer = window.setTimeout(async () => {
@@ -239,11 +288,41 @@ watch(queryText, (val) => {
       const res = await api.autocompleteTags(last)
       suggestions.value = res.items || []
       showSuggestions.value = suggestions.value.length > 0
+      activeSuggestionIdx.value = -1
     } catch {
       suggestions.value = []
     }
-  }, 180)
+  }, 150)
 })
+
+function onSearchKeydown(e: KeyboardEvent) {
+  if (isComposing.value) return
+  if (e.key === 'ArrowDown') {
+    if (suggestions.value.length > 0) {
+      e.preventDefault()
+      showSuggestions.value = true
+      activeSuggestionIdx.value = (activeSuggestionIdx.value + 1) % suggestions.value.length
+    }
+  } else if (e.key === 'ArrowUp') {
+    if (suggestions.value.length > 0) {
+      e.preventDefault()
+      showSuggestions.value = true
+      activeSuggestionIdx.value =
+        activeSuggestionIdx.value <= 0 ? suggestions.value.length - 1 : activeSuggestionIdx.value - 1
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault()
+    if (showSuggestions.value && activeSuggestionIdx.value >= 0 && suggestions.value[activeSuggestionIdx.value]) {
+      applySuggestion(suggestions.value[activeSuggestionIdx.value].tag_en)
+    } else {
+      clearTimeout(autoSearchTimer)
+      search(true)
+    }
+  } else if (e.key === 'Escape') {
+    showSuggestions.value = false
+    activeSuggestionIdx.value = -1
+  }
+}
 
 function applySuggestion(tagEn: string) {
   const parts = queryText.value.trim().split(/\s+/)
@@ -252,6 +331,8 @@ function applySuggestion(tagEn: string) {
   parts[parts.length - 1] = prefix + tagEn
   queryText.value = parts.join(' ') + ' '
   showSuggestions.value = false
+  activeSuggestionIdx.value = -1
+  scheduleAutoSearch(450)
 }
 
 function toggleBatchSelectAt(idx: number, shiftKey: boolean) {
@@ -350,9 +431,33 @@ function onCardClick(item: MediaItem, idx: number, e: MouseEvent) {
   }
 }
 
+watch(loadMoreSentinel, (el) => {
+  if (sentinelObserver) {
+    sentinelObserver.disconnect()
+    sentinelObserver = null
+  }
+  if (el) {
+    sentinelObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          loadNextInfinitePage()
+        }
+      },
+      { rootMargin: '400px' },
+    )
+    sentinelObserver.observe(el)
+  }
+})
+
 onMounted(() => {
   loadSettings()
   search(true)
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(acTimer)
+  clearTimeout(autoSearchTimer)
+  if (sentinelObserver) sentinelObserver.disconnect()
 })
 </script>
 
@@ -366,9 +471,12 @@ onMounted(() => {
           <input
             v-model="queryText"
             class="input w-full pl-9"
-            placeholder="搜索中文或英文 Tag（空格=AND，-tag=排除，a|b=OR，例如：白丝 雷电将军 -nude）"
-            @keyup.enter="search(true)"
+            placeholder="支持中文 / 拼音(如 baizi / slbz) / 英文 Tag（↑↓选择、回车键入、停顿自动搜索）"
+            @keydown="onSearchKeydown"
+            @compositionstart="isComposing = true"
+            @compositionend="isComposing = false; scheduleAutoSearch(700)"
             @focus="showSuggestions = suggestions.length > 0"
+            @blur="() => { showSuggestions = false }"
           />
           <!-- Autocomplete dropdown -->
           <div
@@ -376,9 +484,11 @@ onMounted(() => {
             class="absolute left-0 right-0 top-10 z-30 max-h-64 overflow-y-auto rounded-lg border border-slate-700 bg-surface-900 shadow-2xl"
           >
             <button
-              v-for="s in suggestions"
+              v-for="(s, sIdx) in suggestions"
               :key="s.tag_en"
-              class="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-surface-800"
+              class="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs transition-colors"
+              :class="sIdx === activeSuggestionIdx ? 'bg-indigo-600/40 text-white' : 'hover:bg-surface-800'"
+              @mouseenter="activeSuggestionIdx = sIdx"
               @mousedown.prevent="applySuggestion(s.tag_en)"
             >
               <div>
@@ -507,6 +617,25 @@ onMounted(() => {
               @click="layoutMode = 'masonry'"
             >
               <Columns3 class="h-3.5 w-3.5" /> 瀑布流
+            </button>
+          </div>
+
+          <div class="inline-flex items-center rounded-lg border border-slate-700 bg-surface-900 p-0.5">
+            <button
+              class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+              :class="!infiniteScroll ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'"
+              title="传统分页模式（支持跳页与总页数显示）"
+              @click="toggleInfiniteScroll(false)"
+            >
+              分页
+            </button>
+            <button
+              class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+              :class="infiniteScroll ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'"
+              title="流式加载模式（无限下滑自动加载下一页）"
+              @click="toggleInfiniteScroll(true)"
+            >
+              <InfinityIcon class="h-3.5 w-3.5" /> 无限下滑
             </button>
           </div>
 
@@ -722,20 +851,24 @@ onMounted(() => {
     <!-- Result Meta & Full Pagination Bar -->
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-1">
       <div class="flex flex-wrap items-center gap-2">
-        <span>
+        <span v-if="!infiniteScroll">
           共找到 <strong class="text-white">{{ total }}</strong> 个文件 ·
           第 <strong class="text-indigo-300">{{ page }}</strong> / <strong class="text-white">{{ totalPages }}</strong> 页
           （剩余 <strong class="text-slate-200">{{ remainingPages }}</strong> 页）
         </span>
+        <span v-else>
+          共找到 <strong class="text-white">{{ total }}</strong> 个文件 ·
+          已流式加载 <strong class="text-indigo-300">{{ items.length }}</strong> / <strong class="text-white">{{ total }}</strong> 个
+        </span>
         <select v-model.number="pageSize" class="input py-0.5 text-xs" @change="search(true)">
-          <option :value="24">24 张/页</option>
-          <option :value="48">48 张/页</option>
-          <option :value="96">96 张/页</option>
-          <option :value="150">150 张/页</option>
-          <option :value="200">200 张/页</option>
+          <option :value="24">24 张/批</option>
+          <option :value="48">48 张/批</option>
+          <option :value="96">96 张/批</option>
+          <option :value="150">150 张/批</option>
+          <option :value="200">200 张/批</option>
         </select>
       </div>
-      <div class="flex flex-wrap items-center gap-1.5">
+      <div v-if="!infiniteScroll" class="flex flex-wrap items-center gap-1.5">
         <button class="btn-secondary py-1 px-2 text-xs" :disabled="page <= 1" @click="goToPage(1)">首页</button>
         <button class="btn-secondary py-1 px-2.5 text-xs" :disabled="page <= 1" @click="goToPage(page - 1)">上一页</button>
         <div class="inline-flex items-center gap-1">
@@ -851,8 +984,8 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Bottom Pagination Bar -->
-    <div v-if="!loading && totalPages > 1" class="flex flex-wrap items-center justify-center gap-2 pt-2 text-xs text-slate-400">
+    <!-- Bottom Pagination Bar (Paged Mode) -->
+    <div v-if="!infiniteScroll && !loading && totalPages > 1" class="flex flex-wrap items-center justify-center gap-2 pt-2 text-xs text-slate-400">
       <button class="btn-secondary py-1 px-2 text-xs" :disabled="page <= 1" @click="goToPage(1)">首页</button>
       <button class="btn-secondary py-1 px-3 text-xs" :disabled="page <= 1" @click="goToPage(page - 1)">上一页</button>
       <span>第 <strong class="text-indigo-300">{{ page }}</strong> / {{ totalPages }} 页（余 {{ remainingPages }} 页）</span>
@@ -867,6 +1000,23 @@ onMounted(() => {
       <button class="btn-secondary py-1 px-2 text-xs" @click="goToPage(Number(jumpPageInput))">跳转</button>
       <button class="btn-secondary py-1 px-3 text-xs" :disabled="page >= totalPages" @click="goToPage(page + 1)">下一页</button>
       <button class="btn-secondary py-1 px-2 text-xs" :disabled="page >= totalPages" @click="goToPage(totalPages)">末页</button>
+    </div>
+
+    <!-- Bottom Infinite Scroll Sentinel -->
+    <div
+      v-if="infiniteScroll && !loading && items.length > 0"
+      ref="loadMoreSentinel"
+      class="flex flex-col items-center justify-center gap-2 py-6 text-xs text-slate-400"
+    >
+      <span v-if="loadingMore" class="text-indigo-300">正在流式加载下一批图片...</span>
+      <button
+        v-else-if="hasMore"
+        class="btn-secondary py-1.5 px-4 text-xs"
+        @click="loadNextInfinitePage"
+      >
+        加载更多（已显示 {{ items.length }} / {{ total }}）
+      </button>
+      <span v-else class="text-slate-500">—— 已加载全部 {{ total }} 个文件 ——</span>
     </div>
 
     <!-- Modals -->

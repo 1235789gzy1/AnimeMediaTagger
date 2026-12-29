@@ -315,7 +315,7 @@ class WorkerInferenceEngine:
         model_id: str = "wd-vit-tagger-v3",
         gen_th: float = 0.35,
         char_th: float = 0.60,
-        max_gpu_sub_batch: int = 16,
+        max_gpu_sub_batch: int = 4,
     ) -> list[dict[str, Any]]:
         """True GPU-batched inference: stacks all frames into one tensor and runs CUDA in big chunks."""
         if not batch_images:

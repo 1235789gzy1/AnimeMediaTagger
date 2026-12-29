@@ -12,6 +12,7 @@ import base64
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import io
+import queue
 import socket
 import subprocess
 import threading
@@ -153,6 +154,79 @@ def main() -> None:
             print(f"[Worker] 连接主节点失败 ({exc})，5 秒后重试...")
             time.sleep(5)
 
+    # Dual-thread async prefetch + async submit pipeline so GPU never sits idle waiting for network I/O!
+    stop_event = threading.Event()
+    prefetch_q: queue.Queue = queue.Queue(maxsize=1)
+    submit_q: queue.Queue = queue.Queue(maxsize=4)
+
+    def _prefetch_loop() -> None:
+        pull_client = httpx.Client(timeout=120.0, trust_env=False)
+        try:
+            while not stop_event.is_set():
+                with state_lock:
+                    local_paused = bool(web_state["paused"])
+                    cur_batch_sz = int(web_state["batch_size"])
+                if control.get("paused") or local_paused:
+                    time.sleep(0.8)
+                    continue
+                if prefetch_q.full():
+                    time.sleep(0.05)
+                    continue
+                try:
+                    pull_resp = pull_client.post(
+                        f"{server}/api/workers/pull",
+                        json={"worker_id": args.worker_id, "batch_size": cur_batch_sz},
+                    )
+                    if pull_resp.status_code != 200:
+                        time.sleep(2.0)
+                        continue
+                    payload = pull_resp.json()
+                    tasks = payload.get("tasks") or []
+                    if not tasks:
+                        time.sleep(1.5)
+                        continue
+
+                    def _dec(task: dict):
+                        try:
+                            return task, decode_frames(task["frames_b64"]), None
+                        except Exception as exc:
+                            return task, None, str(exc)
+
+                    with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
+                        decoded = list(pool.map(_dec, tasks))
+
+                    remote_throttle = int(payload.get("throttle_ms") or control.get("throttle_ms") or 0)
+                    prefetch_q.put((decoded, remote_throttle))
+                except Exception as exc:
+                    print(f"[Worker] 预取任务异常: {exc}")
+                    time.sleep(2.0)
+        finally:
+            pull_client.close()
+
+    def _submit_loop() -> None:
+        sub_client = httpx.Client(timeout=120.0, trust_env=False)
+        try:
+            while not stop_event.is_set() or not submit_q.empty():
+                try:
+                    results = submit_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                try:
+                    sub = sub_client.post(
+                        f"{server}/api/workers/submit",
+                        json={"worker_id": args.worker_id, "results": results},
+                    )
+                    sub.raise_for_status()
+                except Exception as exc:
+                    print(f"[Worker] 异步提交结果失败: {exc}")
+        finally:
+            sub_client.close()
+
+    t_pre = threading.Thread(target=_prefetch_loop, daemon=True, name="worker-prefetch")
+    t_sub = threading.Thread(target=_submit_loop, daemon=True, name="worker-submit")
+    t_pre.start()
+    t_sub.start()
+
     last_hb = time.monotonic()
     recent_speed = 0.0
 
@@ -177,7 +251,6 @@ def main() -> None:
 
             with state_lock:
                 local_paused = bool(web_state["paused"])
-                cur_batch_sz = int(web_state["batch_size"])
                 cur_sub_batch = int(web_state["gpu_sub_batch"])
                 cur_throttle = int(web_state["throttle_ms"])
                 cur_temp_limit = int(web_state["temp_limit_c"])
@@ -186,10 +259,9 @@ def main() -> None:
                 with state_lock:
                     web_state["state"] = "paused"
                     web_state["speed_ips"] = 0.0
-                time.sleep(1.5)
+                time.sleep(1.0)
                 continue
 
-            # Optional thermal protection for laptop GPUs
             if cur_temp_limit > 0:
                 gstat = query_nvidia_gpu_stats()
                 if gstat.get("available") and (gstat.get("temp_c") or 0) >= cur_temp_limit:
@@ -201,47 +273,21 @@ def main() -> None:
                     web_state["thermal_throttling"] = False
 
             try:
-                batch_sz = cur_batch_sz
-                pull_resp = client.post(
-                    f"{server}/api/workers/pull",
-                    json={"worker_id": args.worker_id, "batch_size": batch_sz},
-                )
-                if pull_resp.status_code != 200:
-                    time.sleep(3.0)
-                    continue
-                payload = pull_resp.json()
-                tasks = payload.get("tasks") or []
-                throttle_ms = max(cur_throttle, int(payload.get("throttle_ms") or control.get("throttle_ms") or 0))
-            except Exception as exc:
-                print(f"[Worker] 拉取任务异常: {exc}")
-                time.sleep(3.0)
-                continue
-
-            if not tasks:
+                decoded, remote_throttle = prefetch_q.get(timeout=1.0)
+            except queue.Empty:
                 recent_speed = 0.0
                 with state_lock:
                     web_state["state"] = "idle"
                     web_state["speed_ips"] = 0.0
-                time.sleep(2.0)
                 continue
 
+            throttle_ms = max(cur_throttle, remote_throttle)
             with state_lock:
                 web_state["state"] = "running"
 
             t0 = time.monotonic()
             results = []
 
-            # Parallel base64 JPEG decode across CPU threads
-            def _decode_task(task: dict):
-                try:
-                    return task, decode_frames(task["frames_b64"]), None
-                except Exception as exc:
-                    return task, None, str(exc)
-
-            with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
-                decoded = list(pool.map(_decode_task, tasks))
-
-            # Group valid tasks by model_id for true GPU-batched CUDA inference!
             by_model: dict[str, list[tuple[dict, list[Image.Image]]]] = defaultdict(list)
             for task, imgs, err in decoded:
                 if err or not imgs:
@@ -278,7 +324,6 @@ def main() -> None:
                             }
                         )
                 except Exception as exc:
-                    # Fallback to per-item inference if batch fails (e.g. VRAM spike)
                     print(f"[Worker] 批量推理回退逐张 ({mid}): {exc}")
                     for task, imgs in group:
                         try:
@@ -318,22 +363,16 @@ def main() -> None:
                 if by_model:
                     web_state["last_model"] = next(iter(by_model.keys()))
 
-            try:
-                sub = client.post(
-                    f"{server}/api/workers/submit",
-                    json={"worker_id": args.worker_id, "results": results},
-                )
-                sub.raise_for_status()
-                print(
-                    f"[Worker] 完成 {len(results)} 张 | 速度 {recent_speed:.2f} 张/秒 | 限流延迟 {throttle_ms}ms"
-                )
-            except Exception as exc:
-                print(f"[Worker] 提交结果失败: {exc}")
-                time.sleep(2.0)
+            submit_q.put(results)
+            print(
+                f"[Worker] 完成 {len(results)} 张 | 速度 {recent_speed:.2f} 张/秒 | 限流延迟 {throttle_ms}ms"
+            )
 
     except KeyboardInterrupt:
-        print("\n[Worker] 已安全退出，未完成任务将由 TrueNAS 主节点自动回收。")
+        print("\n[Worker] 正在等待最后一批结果提交并安全退出...")
     finally:
+        stop_event.set()
+        t_sub.join(timeout=5.0)
         client.close()
 
 

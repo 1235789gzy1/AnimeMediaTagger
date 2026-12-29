@@ -137,6 +137,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Live Rolling Line Chart (GPU Util %, VRAM %, Temp °C) -->
+  <div class="card" style="margin-bottom:16px;">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div style="font-weight:600;font-size:13px;color:#fff;">实时负载曲线（最近 2 分钟）</div>
+      <div class="row" style="font-size:11px;gap:14px;">
+        <span style="color:#818cf8;">● GPU 占用 %</span>
+        <span style="color:#38bdf8;">● 显存 %</span>
+        <span style="color:#fbbf24;">● 温度 °C</span>
+      </div>
+    </div>
+    <canvas id="gpuChart" width="900" height="150" style="width:100%;height:150px;display:block;border-radius:8px;background:#090d16;"></canvas>
+  </div>
+
   <!-- Live Tuning Controls -->
   <div class="card">
     <div class="row" style="justify-content:space-between;">
@@ -178,6 +191,67 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let initialized = false;
 let currentPaused = false;
+const MAX_POINTS = 60;
+const histUtil = [];
+const histMem = [];
+const histTemp = [];
+
+function drawChart() {
+  const canvas = document.getElementById('gpuChart');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width > 0 && (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr))) {
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+  }
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  // Horizontal grid lines (0, 25, 50, 75, 100)
+  ctx.strokeStyle = 'rgba(51,65,85,0.45)';
+  ctx.lineWidth = 1 * dpr;
+  ctx.font = `${10 * dpr}px ui-monospace, monospace`;
+  ctx.fillStyle = '#64748b';
+  for (const pct of [0, 25, 50, 75, 100]) {
+    const y = H - (pct / 100) * (H - 18 * dpr) - 8 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(28 * dpr, y);
+    ctx.lineTo(W - 6 * dpr, y);
+    ctx.stroke();
+    ctx.fillText(String(pct), 4 * dpr, y + 3 * dpr);
+  }
+
+  function plotSeries(arr, color, fill) {
+    if (arr.length < 2) return;
+    const x0 = 28 * dpr, x1 = W - 6 * dpr;
+    const step = (x1 - x0) / (MAX_POINTS - 1);
+    const startIdx = MAX_POINTS - arr.length;
+    ctx.beginPath();
+    arr.forEach((v, i) => {
+      const x = x0 + (startIdx + i) * step;
+      const clamped = Math.max(0, Math.min(100, v || 0));
+      const y = H - (clamped / 100) * (H - 18 * dpr) - 8 * dpr;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 * dpr;
+    ctx.stroke();
+    if (fill) {
+      ctx.lineTo(x0 + (startIdx + arr.length - 1) * step, H - 8 * dpr);
+      ctx.lineTo(x0 + startIdx * step, H - 8 * dpr);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+  }
+
+  plotSeries(histUtil, '#818cf8', 'rgba(129,140,248,0.14)');
+  plotSeries(histMem, '#38bdf8', null);
+  plotSeries(histTemp, '#fbbf24', null);
+}
 
 function colorByPct(v, warnAt, errAt) {
   if (v >= errAt) return '#f43f5e';
@@ -240,6 +314,14 @@ async function poll() {
       mb.style.width = `${g.mem_pct || 0}%`;
       mb.style.background = colorByPct(g.mem_pct || 0, 82, 92);
       document.getElementById('gpuMemSub').textContent = `显存占比 ${g.mem_pct}% · 保持 < 90% 防溢出共享内存`;
+
+      histUtil.push(util);
+      histMem.push(g.mem_pct || 0);
+      histTemp.push(temp);
+      if (histUtil.length > MAX_POINTS) histUtil.shift();
+      if (histMem.length > MAX_POINTS) histMem.shift();
+      if (histTemp.length > MAX_POINTS) histTemp.shift();
+      drawChart();
     } else {
       document.getElementById('gpuName').textContent = '非 NVIDIA 显卡或未检测到 nvidia-smi';
     }

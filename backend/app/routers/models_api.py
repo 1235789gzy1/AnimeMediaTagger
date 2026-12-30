@@ -177,6 +177,52 @@ def run_visual_ai_detect_backfill(
 
         norm_dir = normalize_path(dir_prefix.strip())
 
+    # Visual AI detector -> dispatch to the distributed TaskItem queue so LAN GPU Workers process it at 20x+ speed!
+    if not is_meta_only:
+        from ..models import TaskItem
+
+        q = db.query(MediaContent.content_hash).filter(
+            MediaContent.orphaned_at.is_(None),
+            MediaContent.status != "incomplete",
+        )
+        if norm_dir:
+            q = (
+                q.join(FileLocation, FileLocation.content_hash == MediaContent.content_hash)
+                .filter(FileLocation.is_deleted == False, FileLocation.dir_path.ilike(f"{norm_dir}%"))
+                .distinct()
+            )
+        if only_unscored:
+            q = q.filter(MediaContent.ai_source == "none")
+        else:
+            q = q.filter(~MediaContent.ai_source.like("metadata_%"))
+
+        target_hashes = [h for (h,) in q.all()]
+        existing_q = {
+            h
+            for (h,) in db.query(TaskItem.content_hash)
+            .filter(TaskItem.task_type == "ai_detect", TaskItem.status.in_(["queued", "leased"]))
+            .all()
+        }
+        to_add = [h for h in target_hashes if h not in existing_q]
+        for i in range(0, len(to_add), 2000):
+            batch_rows = [
+                TaskItem(
+                    content_hash=h,
+                    task_type="ai_detect",
+                    model_id=chosen_model_id,
+                    priority=60,
+                    status="queued",
+                )
+                for h in to_add[i : i + 2000]
+            ]
+            db.bulk_save_objects(batch_rows)
+            db.commit()
+        return {
+            "ok": True,
+            "queued": len(to_add),
+            "message": f"已将 {len(to_add)} 张图的视觉 AI 鉴图任务（{chosen_model_id}）加入队列，交由局域网 GPU 节点高速处理！",
+        }
+
     _ai_detect_job.update({"running": True, "processed": 0, "total": 0, "detected_ai": 0, "message": "准备扫描..."})
 
     def _job():

@@ -148,6 +148,19 @@ def worker_submit_results(req: WorkerSubmitRequest, db: Session = Depends(get_db
             task.leased_by = None
             continue
 
+        if task.task_type == "ai_detect":
+            from ..models import MediaContent
+
+            mc = db.get(MediaContent, item.content_hash)
+            if mc is not None and item.ai_score is not None and not (mc.ai_source or "").startswith("metadata_"):
+                sc = float(item.ai_score)
+                mc.ai_score = sc
+                mc.ai_source = "model" if sc >= 0.5 else "model_real"
+            task.status = "done"
+            task.error_message = None
+            accepted += 1
+            continue
+
         apply_inference_results(
             db,
             content_hash=item.content_hash,

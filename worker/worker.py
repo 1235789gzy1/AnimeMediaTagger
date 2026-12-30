@@ -392,22 +392,52 @@ def main() -> None:
             t0 = time.monotonic()
             results = []
 
-            by_model: dict[str, list[tuple[dict, list[Image.Image]]]] = defaultdict(list)
+            by_model: dict[tuple[str, str], list[tuple[dict, list[Image.Image]]]] = defaultdict(list)
             for task, imgs, err in decoded:
+                ttype = task.get("task_type") or "full_infer"
+                mid = task.get("model_id") or ("ai-anime-detector-vit" if ttype == "ai_detect" else "wd-vit-tagger-v3")
                 if err or not imgs:
                     results.append(
                         {
                             "task_id": task["task_id"],
                             "content_hash": task["content_hash"],
-                            "model_id": task.get("model_id") or "wd-vit-tagger-v3",
+                            "model_id": mid,
                             "error": err or "empty frames",
                         }
                     )
                 else:
-                    mid = task.get("model_id") or "wd-vit-tagger-v3"
-                    by_model[mid].append((task, imgs))
+                    by_model[(ttype, mid)].append((task, imgs))
 
-            for mid, group in by_model.items():
+            for (ttype, mid), group in by_model.items():
+                if ttype == "ai_detect":
+                    try:
+                        scores = engine.infer_ai_score_batch(
+                            [imgs for _, imgs in group],
+                            model_id=mid,
+                            max_gpu_sub_batch=max(1, cur_sub_batch),
+                        )
+                        for (task, _), sc in zip(group, scores):
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": mid,
+                                    "ai_score": sc,
+                                }
+                            )
+                    except Exception as exc:
+                        print(f"[Worker] 批量 AI 鉴图失败 ({mid}): {exc}")
+                        for task, _ in group:
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": mid,
+                                    "error": str(exc),
+                                }
+                            )
+                    continue
+
                 try:
                     outs = engine.infer_batch(
                         [imgs for _, imgs in group],

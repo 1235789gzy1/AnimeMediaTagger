@@ -78,6 +78,13 @@ KNOWN_REPOS: dict[str, dict[str, Any]] = {
         "tags_file": "selected_tags.csv",
         "input_size": 448,
     },
+    "ai-anime-detector-vit": {
+        "repo_id": "onnx-community/AI-Anime-Image-Detector-ViT-ONNX",
+        "model_file": "onnx/model.onnx",
+        "tags_file": "",
+        "input_size": 512,
+        "role": "ai_detector",
+    },
 }
 
 DANBOORU_CAT_MAP = {
@@ -196,14 +203,16 @@ class WorkerInferenceEngine:
         input_size = int(meta["input_size"]) if meta else 448
 
         onnx_path = target_dir / model_file
-        csv_path = target_dir / tags_file
+        csv_path = (target_dir / tags_file) if tags_file else (target_dir / "_no_tags_")
 
-        if (not onnx_path.exists() or not csv_path.exists()) and meta:
+        if (not onnx_path.exists() or (tags_file and not csv_path.exists())) and meta:
             from huggingface_hub import hf_hub_download
 
             print(f"[Worker] 正在下载模型 {model_id} ({meta['repo_id']})...")
-            hf_hub_download(repo_id=meta["repo_id"], filename=model_file, local_dir=str(target_dir))
-            hf_hub_download(repo_id=meta["repo_id"], filename=tags_file, local_dir=str(target_dir))
+            if not onnx_path.exists():
+                hf_hub_download(repo_id=meta["repo_id"], filename=model_file, local_dir=str(target_dir))
+            if tags_file and not csv_path.exists():
+                hf_hub_download(repo_id=meta["repo_id"], filename=tags_file, local_dir=str(target_dir))
 
         if not onnx_path.exists():
             raise FileNotFoundError(f"找不到模型文件 {onnx_path}，请将自定义 ONNX 模型放入 {target_dir}")
@@ -220,7 +229,7 @@ class WorkerInferenceEngine:
         sess = ort.InferenceSession(str(onnx_path), providers=providers)
 
         table: list[tuple[str, str]] = []
-        if csv_path.suffix.lower() == ".json":
+        if csv_path.exists() and csv_path.suffix.lower() == ".json":
             data = json.loads(csv_path.read_text(encoding="utf-8"))
             tm = (data.get("dataset_info") or {}).get("tag_mapping") or {}
             idx_to_tag = tm.get("idx_to_tag") or {}
@@ -231,7 +240,7 @@ class WorkerInferenceEngine:
                 for k, rn in idx_to_tag.items():
                     cat = str(tag_to_cat.get(rn) or "general").strip().lower()
                     table[int(k)] = (str(rn).strip().lower(), "meta" if cat == "year" else cat)
-        else:
+        elif csv_path.exists():
             with csv_path.open("r", encoding="utf-8") as f:
                 for row in csv.DictReader(f):
                     name = (row.get("name") or "").strip().lower()
@@ -377,3 +386,47 @@ class WorkerInferenceEngine:
         char_th: float = 0.60,
     ) -> dict[str, Any]:
         return self.infer_batch([images], model_id=model_id, gen_th=gen_th, char_th=char_th)[0]
+
+    def infer_ai_score_batch(
+        self,
+        batch_images: list[list[Image.Image]],
+        model_id: str = "ai-anime-detector-vit",
+        max_gpu_sub_batch: int = 4,
+    ) -> list[float | None]:
+        """Run visual AI-image detector (e.g. AI-Anime-Detector ViT) on GPU in sub-batches."""
+        if not batch_images:
+            return []
+        sess, _table, input_size = self._load_session(model_id)
+        input_name = sess.get_inputs()[0].name
+        size = input_size or 512
+
+        rep_arrs: list[np.ndarray | None] = []
+        valid_indices: list[int] = []
+        for idx, frames in enumerate(batch_images):
+            if not frames:
+                rep_arrs.append(None)
+                continue
+            im = frames[len(frames) // 2].convert("RGB").resize((size, size), Image.Resampling.BILINEAR)
+            arr = np.asarray(im, dtype=np.float32) / 255.0
+            arr = (arr - 0.5) / 0.5
+            arr = np.transpose(arr, (2, 0, 1))
+            rep_arrs.append(arr)
+            valid_indices.append(idx)
+
+        scores: list[float | None] = [None for _ in batch_images]
+        if not valid_indices:
+            return scores
+
+        step = max(1, int(max_gpu_sub_batch))
+        for i in range(0, len(valid_indices), step):
+            sub_idx = valid_indices[i : i + step]
+            batch_np = np.stack([rep_arrs[k] for k in sub_idx], axis=0).astype(np.float32)  # type: ignore
+            logits = np.asarray(sess.run(None, {input_name: batch_np})[0], dtype=np.float32)
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exps = np.exp(shifted)
+            probs = exps / np.sum(exps, axis=1, keepdims=True)
+            for row_i, orig_idx in enumerate(sub_idx):
+                ai_prob = float(probs[row_i, 1]) if probs.shape[1] >= 2 else float(probs[row_i, 0])
+                scores[orig_idx] = round(ai_prob, 4)
+
+        return scores

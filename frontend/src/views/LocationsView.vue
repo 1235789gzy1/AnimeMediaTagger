@@ -210,9 +210,9 @@ onUnmounted(() => {
     </div>
 
     <!-- Duplicate Cleaner Pro 5 Style Split-Pane: Left Directory Tree -> Center Arrows -> Right Search Locations -->
-    <div class="flex flex-col lg:flex-row gap-3 items-stretch">
+    <div class="flex flex-col lg:flex-row gap-3 items-stretch lg:h-[calc(100vh-220px)] lg:min-h-[540px]">
       <!-- Left Pane: Persistent Expandable Directory Tree -->
-      <div class="card w-full lg:w-[340px] shrink-0 flex flex-col overflow-hidden">
+      <div class="card w-full lg:w-[340px] shrink-0 flex flex-col overflow-hidden min-h-0">
         <div class="flex items-center justify-between border-b border-slate-800 bg-emerald-950/30 px-3 py-2">
           <span class="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
             <FolderOpen class="h-4 w-4" /> 可操作文件夹（双击展开）
@@ -250,7 +250,7 @@ onUnmounted(() => {
           {{ treeError }}
         </div>
 
-        <div class="flex-1 h-[430px] overflow-y-auto bg-surface-950/70 p-1.5 space-y-0.5">
+        <div class="flex-1 min-h-0 overflow-y-auto bg-surface-950/70 p-1.5 space-y-0.5 max-h-[460px] lg:max-h-none">
           <div v-if="treeLoading" class="p-4 text-center text-xs text-slate-400">加载目录树中...</div>
           <div v-else-if="treeEntries.length === 0" class="p-4 text-center text-xs text-slate-500">该目录下无子文件夹</div>
           <FolderTreeNode
@@ -289,7 +289,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Right Pane: Search Locations Table -->
-      <div class="card flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div class="card flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-emerald-950/30 px-3 py-2 text-xs">
           <span class="font-semibold text-emerald-300">搜索位置（已添加 {{ roots.length }} 个）</span>
           <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
@@ -309,7 +309,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="flex-1 overflow-auto max-h-[480px]">
+        <div class="flex-1 min-h-0 overflow-auto max-h-[480px] lg:max-h-none">
           <table class="w-full text-left text-xs">
             <thead class="sticky top-0 bg-surface-950 text-slate-400 border-b border-slate-800 z-10">
               <tr>

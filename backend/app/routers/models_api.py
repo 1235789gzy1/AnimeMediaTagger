@@ -166,10 +166,11 @@ def run_visual_ai_detect_backfill(
     else:
         m = db.query(ModelRegistry).filter(ModelRegistry.role == "ai_detector", ModelRegistry.is_default == True).first()
 
-    if not m or m.id == "metadata-only" or not m.is_downloaded:
+    if not m or (m.id != "metadata-only" and not m.is_downloaded):
         raise HTTPException(400, "请先下载「AI-Anime-Detector ViT」（或其他视觉鉴图模型）并确保已就绪")
 
     chosen_model_id = m.id
+    is_meta_only = chosen_model_id == "metadata-only"
     norm_dir = ""
     if dir_prefix.strip():
         from ..services.scanner import normalize_path
@@ -199,33 +200,56 @@ def run_visual_ai_detect_backfill(
 
             rows = q.all()
             _ai_detect_job["total"] = len(rows)
-            _ai_detect_job["message"] = f"正在使用 {chosen_model_id} 批量鉴别 {len(rows)} 张图..."
+            if is_meta_only:
+                from ..services.hasher import inspect_ai_metadata
 
-            batch_size = 8
-            for start in range(0, len(rows), batch_size):
-                chunk = rows[start : start + batch_size]
-                frames_list: list[list[Image.Image]] = []
-                for mc in chunk:
-                    im_loaded: list[Image.Image] = []
-                    if mc.thumb_path:
-                        tp = cache_dir / mc.thumb_path
-                        if tp.exists():
-                            try:
-                                with Image.open(tp) as tim:
-                                    im_loaded = [tim.convert("RGB")]
-                            except Exception:
-                                pass
-                    frames_list.append(im_loaded)
-
-                scores = inference_manager.infer_ai_score_batch(sess, frames_list, model_id=chosen_model_id)
-                for mc, sc in zip(chunk, scores):
-                    if sc is not None and not mc.ai_source.startswith("metadata_"):
-                        mc.ai_score = float(sc)
-                        mc.ai_source = "model" if sc >= 0.5 else "model_real"
-                        if sc >= 0.75:
+                _ai_detect_job["message"] = f"正在使用元数据极速查 AI，共 {len(rows)} 张图..."
+                for idx, mc in enumerate(rows, start=1):
+                    loc = (
+                        sess.query(FileLocation)
+                        .filter(FileLocation.content_hash == mc.content_hash, FileLocation.is_deleted == False)
+                        .first()
+                    )
+                    if loc and Path(loc.file_path).exists():
+                        src, sc, summary = inspect_ai_metadata(loc.file_path)
+                        if src != "none":
+                            mc.ai_source = src
+                            mc.ai_score = float(sc)
+                            if summary:
+                                mc.ai_meta_summary = summary
                             _ai_detect_job["detected_ai"] += 1
                     _ai_detect_job["processed"] += 1
+                    if idx % 200 == 0:
+                        sess.commit()
                 sess.commit()
+            else:
+                _ai_detect_job["message"] = f"正在使用 {chosen_model_id} 批量鉴别 {len(rows)} 张图..."
+
+                batch_size = 8
+                for start in range(0, len(rows), batch_size):
+                    chunk = rows[start : start + batch_size]
+                    frames_list: list[list[Image.Image]] = []
+                    for mc in chunk:
+                        im_loaded: list[Image.Image] = []
+                        if mc.thumb_path:
+                            tp = cache_dir / mc.thumb_path
+                            if tp.exists():
+                                try:
+                                    with Image.open(tp) as tim:
+                                        im_loaded = [tim.convert("RGB")]
+                                except Exception:
+                                    pass
+                        frames_list.append(im_loaded)
+
+                    scores = inference_manager.infer_ai_score_batch(sess, frames_list, model_id=chosen_model_id)
+                    for mc, sc in zip(chunk, scores):
+                        if sc is not None and not mc.ai_source.startswith("metadata_"):
+                            mc.ai_score = float(sc)
+                            mc.ai_source = "model" if sc >= 0.5 else "model_real"
+                            if sc >= 0.75:
+                                _ai_detect_job["detected_ai"] += 1
+                        _ai_detect_job["processed"] += 1
+                    sess.commit()
 
             _ai_detect_job["message"] = f"完成！共检测 {_ai_detect_job['processed']} 张，识别出疑似 AI 图 {_ai_detect_job['detected_ai']} 张。"
         except Exception as exc:

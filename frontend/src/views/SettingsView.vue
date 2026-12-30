@@ -205,7 +205,7 @@ onMounted(loadAll)
     </div>
 
     <!-- Tag / Vector / Thumbnail Cache & Per-Device Cleanup (Admin Only) -->
-    <div class="card p-5 space-y-4 text-xs" v-if="isAdmin && storageStats">
+    <div class="card p-5 space-y-4 text-xs" v-if="isAdmin">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
         <div class="font-semibold text-sm text-white flex items-center gap-2">
           <Database class="h-4 w-4 text-sky-400" /> Tag / 向量库 / 缩略图缓存与设备痕迹管理
@@ -227,11 +227,13 @@ onMounted(loadAll)
             清理超期孤立缓存 (&gt;{{ cfg.orphan_retention_days }}天)
           </button>
           <button class="btn-danger text-xs py-1" @click="runOrphanGc(true)">
-            <Eraser class="h-3.5 w-3.5" /> 立即清空全部孤立缓存 ({{ storageStats.orphaned_contents }})
+            <Eraser class="h-3.5 w-3.5" /> 立即清空全部孤立缓存 ({{ storageStats?.orphaned_contents ?? 0 }})
           </button>
         </div>
       </div>
 
+      <div v-if="!storageStats" class="py-4 text-center text-slate-400">正在加载存储统计...</div>
+      <template v-else>
       <div class="grid grid-cols-2 md:grid-cols-5 gap-2.5">
         <div class="rounded-lg border border-slate-800 bg-surface-950 p-2.5">
           <div class="text-slate-400">内容哈希缓存</div>
@@ -248,7 +250,8 @@ onMounted(loadAll)
         <div class="rounded-lg border border-slate-800 bg-surface-950 p-2.5">
           <div class="text-slate-400">SSD 缩略图缓存</div>
           <div class="mt-0.5 text-base font-bold text-emerald-300">
-            {{ storageStats.thumb_count }} 张 · {{ formatBytes(storageStats.thumb_bytes) }}
+            <span v-if="storageStats.thumb_count < 0" class="text-xs text-slate-400">后台统计中...</span>
+            <span v-else>{{ storageStats.thumb_count }} 张 · {{ formatBytes(storageStats.thumb_bytes) }}</span>
           </div>
         </div>
         <div class="rounded-lg border border-slate-800 bg-surface-950 p-2.5">
@@ -286,6 +289,7 @@ onMounted(loadAll)
           </div>
         </div>
       </div>
+      </template>
     </div>
 
     <!-- Custom Download Filename Templates -->

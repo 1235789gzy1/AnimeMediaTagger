@@ -111,51 +111,75 @@ def get_meme_frontend_config(db: Session = Depends(get_db)):
 
 
 _THUMB_STATS_CACHE: dict[str, tuple[float, int, int]] = {}
+_THUMB_SCAN_RUNNING: set[str] = set()
 
 
-def _scan_thumb_dir_fast(thumb_dir: Path, force: bool = False) -> tuple[int, int]:
-    """Fast os.scandir() walk with 60s TTL cache so Settings page opens instantaneously."""
+def _bg_scan_thumb_dir(thumb_dir_str: str) -> None:
+    try:
+        count = 0
+        total_bytes = 0
+        if os.path.isdir(thumb_dir_str):
+            stack = [thumb_dir_str]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                elif entry.name.endswith(".webp"):
+                                    count += 1
+                                    total_bytes += entry.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        _THUMB_STATS_CACHE[thumb_dir_str] = (time.monotonic(), count, total_bytes)
+    finally:
+        _THUMB_SCAN_RUNNING.discard(thumb_dir_str)
+
+
+def _get_thumb_stats_nonblocking(thumb_dir: Path, force: bool = False) -> tuple[int, int, bool]:
+    """Return cached thumbnail count/bytes instantaneously and refresh 270k+ files asynchronously in background."""
     key = str(thumb_dir)
     now = time.monotonic()
     cached = _THUMB_STATS_CACHE.get(key)
-    if not force and cached and (now - cached[0]) < 60.0:
-        return cached[1], cached[2]
-    count = 0
-    total_bytes = 0
-    if thumb_dir.is_dir():
-        stack = [key]
-        while stack:
-            cur = stack.pop()
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                stack.append(entry.path)
-                            elif entry.name.endswith(".webp"):
-                                count += 1
-                                total_bytes += entry.stat(follow_symlinks=False).st_size
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-    _THUMB_STATS_CACHE[key] = (now, count, total_bytes)
-    return count, total_bytes
+    stale = force or not cached or (now - cached[0]) >= 600.0
+    if stale and key not in _THUMB_SCAN_RUNNING:
+        _THUMB_SCAN_RUNNING.add(key)
+        threading.Thread(target=_bg_scan_thumb_dir, args=(key,), daemon=True, name="amt-thumb-stats").start()
+    if cached:
+        return cached[1], cached[2], (key in _THUMB_SCAN_RUNNING)
+    return -1, 0, True
 
 
 @router.get("/storage-stats")
 def get_storage_stats(refresh: bool = False, db: Session = Depends(get_db)):
     """Inspect Tag / Vector / Thumbnail cache footprint and per-volume breakdown for cleanup."""
+    from sqlalchemy import text
+
     refresh_volume_online_status(db)
     total_contents = db.query(func.count(MediaContent.content_hash)).scalar() or 0
     orphaned_contents = db.query(func.count(MediaContent.content_hash)).filter(MediaContent.orphaned_at.is_not(None)).scalar() or 0
     total_locations = db.query(func.count(FileLocation.id)).filter(FileLocation.is_deleted == False).scalar() or 0
-    total_tags = db.query(func.count(MediaTag.id)).scalar() or 0
     total_vectors = db.query(func.count(MediaContent.content_hash)).filter(MediaContent.embedding_blob.is_not(None)).scalar() or 0
+
+    # Fast O(1) approximate count for 10M+ media_tags on PostgreSQL (0.2ms instead of 2s full scan)
+    total_tags = 0
+    try:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            est = db.execute(text("SELECT reltuples::bigint FROM pg_class WHERE relname = 'media_tags'")).scalar()
+            if est and int(est) > 0:
+                total_tags = int(est)
+    except Exception:
+        total_tags = 0
+    if total_tags <= 0:
+        total_tags = db.query(func.count(MediaTag.id)).scalar() or 0
 
     cache_dir = Path(get_setting(db, "cache_dir"))
     thumb_dir = cache_dir / "thumbs"
-    thumb_count, thumb_bytes = _scan_thumb_dir_fast(thumb_dir, force=refresh)
+    thumb_count, thumb_bytes, thumb_scanning = _get_thumb_stats_nonblocking(thumb_dir, force=refresh)
 
     vols = db.query(Volume).order_by(Volume.is_online.desc(), Volume.id.asc()).all()
     vol_list = []

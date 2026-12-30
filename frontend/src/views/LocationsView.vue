@@ -201,8 +201,12 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="msg" class="rounded-lg border border-indigo-700/50 bg-indigo-950/40 px-3 py-2 text-xs text-indigo-200">
-      {{ msg }}
+    <div
+      v-if="msg"
+      class="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,42rem)] flex items-center justify-between gap-3 rounded-xl border border-indigo-500/60 bg-indigo-950/95 px-4 py-2.5 text-xs text-indigo-100 shadow-2xl backdrop-blur-md"
+    >
+      <span>{{ msg }}</span>
+      <button class="shrink-0 text-indigo-300/80 hover:text-white px-1" title="关闭提示" @click="msg = ''">✕</button>
     </div>
 
     <!-- Duplicate Cleaner Pro 5 Style Split-Pane: Left Directory Tree -> Center Arrows -> Right Search Locations -->

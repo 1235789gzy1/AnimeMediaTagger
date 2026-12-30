@@ -133,8 +133,12 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-4 max-w-5xl mx-auto">
-    <div v-if="msg" class="rounded-lg border border-emerald-700/50 bg-emerald-950/40 px-4 py-2 text-xs text-emerald-200">
-      {{ msg }}
+    <div
+      v-if="msg"
+      class="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,42rem)] flex items-center justify-between gap-3 rounded-xl border border-emerald-500/60 bg-emerald-950/95 px-4 py-2.5 text-xs text-emerald-100 shadow-2xl backdrop-blur-md"
+    >
+      <span>{{ msg }}</span>
+      <button class="shrink-0 text-emerald-300/80 hover:text-white px-1" title="关闭提示" @click="msg = ''">✕</button>
     </div>
 
     <div v-if="!isAdmin" class="rounded-lg border border-amber-700/50 bg-amber-950/35 px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between">

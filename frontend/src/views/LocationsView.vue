@@ -152,6 +152,16 @@ async function forgetOfflineVolume(vol: VolumeItem) {
   await loadAll()
 }
 
+function formatEta(sec: number | null | undefined): string {
+  if (sec == null || sec < 0) return ''
+  if (sec < 60) return `${sec} 秒`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  if (m < 60) return `${m} 分 ${s} 秒`
+  const h = Math.floor(m / 60)
+  return `${h} 小时 ${m % 60} 分`
+}
+
 onMounted(() => {
   loadAll()
   loadTree('')
@@ -171,33 +181,53 @@ onUnmounted(() => {
 <template>
   <div class="space-y-4">
     <!-- Live Scan Progress Banner -->
-    <div class="card p-4 flex flex-wrap items-center justify-between gap-4">
-      <div class="space-y-1">
-        <div class="flex items-center gap-2 font-semibold text-white">
-          <HardDrive class="h-5 w-5 text-indigo-400" />
-          <span>扫描位置与文件感知管理（Duplicate Cleaner Pro 5 风格左右直选）</span>
+    <div class="card p-4 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-4">
+        <div class="space-y-1 min-w-0 flex-1">
+          <div class="flex items-center gap-2 font-semibold text-white">
+            <HardDrive class="h-5 w-5 text-indigo-400" />
+            <span>扫描位置与文件感知管理（Duplicate Cleaner Pro 5 风格左右直选）</span>
+          </div>
+          <div v-if="scanStatus?.is_scanning" class="text-xs text-emerald-300 font-mono truncate">
+            正在扫描：{{ scanStatus.scanned_files }} / {{ scanStatus.total_files || '?' }}
+            <span v-if="!scanStatus.counting_done" class="text-sky-300"> (统计总数中...)</span>
+            <span v-else class="text-indigo-300 font-bold"> ({{ scanStatus.progress_pct }}%)</span>
+            · {{ scanStatus.speed_fps || 0 }} 个/秒
+            <span v-if="scanStatus.eta_sec != null"> · 预计剩余 {{ formatEta(scanStatus.eta_sec) }}</span>
+            · 复用 {{ scanStatus.cache_hits }} / 新增 {{ scanStatus.new_contents }}
+          </div>
+          <div v-else class="text-xs text-slate-400">
+            实时文件感知监听目录数：{{ scanStatus?.watcher?.watched_paths?.length || 0 }} · 左侧展开目录树，悬停点 + / × 或点中间箭头即可批量快速添加包含/排除目录
+          </div>
         </div>
-        <div v-if="scanStatus?.is_scanning" class="text-xs text-emerald-300 font-mono">
-          正在扫描：已处理 {{ scanStatus.scanned_files }} 个（哈希秒认复用 {{ scanStatus.cache_hits }} / 新增 {{ scanStatus.new_contents }} / 不完整跳过 {{ scanStatus.incomplete_files }}） · {{ scanStatus.current_path }}
-        </div>
-        <div v-else class="text-xs text-slate-400">
-          实时文件感知监听目录数：{{ scanStatus?.watcher?.watched_paths?.length || 0 }} · 左侧展开目录树，悬停点 + / × 或点中间箭头即可批量快速添加包含/排除目录
+
+        <div class="flex flex-wrap gap-2 items-center shrink-0">
+          <span v-if="ocrStatus?.running" class="text-xs text-sky-300 font-mono">
+            OCR 识字中 {{ ocrStatus.processed }}/{{ ocrStatus.total }} (有字:{{ ocrStatus.matched }})
+          </span>
+          <button class="btn-secondary text-xs" :disabled="ocrStatus?.running" @click="triggerOcr('')">
+            补跑 OCR 识字
+          </button>
+          <button class="btn-secondary text-xs" @click="loadAll">
+            <RefreshCw class="h-3.5 w-3.5" /> 刷新状态
+          </button>
+          <button class="btn-primary text-xs" :disabled="scanStatus?.is_scanning" @click="triggerScan()">
+            <Play class="h-3.5 w-3.5" /> {{ scanStatus?.is_scanning ? '扫描进行中...' : '立即全量增量扫描' }}
+          </button>
         </div>
       </div>
 
-      <div class="flex flex-wrap gap-2 items-center">
-        <span v-if="ocrStatus?.running" class="text-xs text-sky-300 font-mono">
-          OCR 识字中 {{ ocrStatus.processed }}/{{ ocrStatus.total }} (有字:{{ ocrStatus.matched }})
-        </span>
-        <button class="btn-secondary text-xs" :disabled="ocrStatus?.running" @click="triggerOcr('')">
-          补跑 OCR 识字
-        </button>
-        <button class="btn-secondary text-xs" @click="loadAll">
-          <RefreshCw class="h-3.5 w-3.5" /> 刷新状态
-        </button>
-        <button class="btn-primary text-xs" :disabled="scanStatus?.is_scanning" @click="triggerScan()">
-          <Play class="h-3.5 w-3.5" /> {{ scanStatus?.is_scanning ? '扫描进行中...' : '立即全量增量扫描' }}
-        </button>
+      <!-- Visual Progress Bar when scanning -->
+      <div v-if="scanStatus?.is_scanning" class="space-y-1">
+        <div class="h-2 w-full rounded-full bg-surface-950 overflow-hidden border border-slate-800">
+          <div
+            class="h-full bg-gradient-to-r from-indigo-500 via-sky-400 to-emerald-400 transition-all duration-500"
+            :style="{ width: `${Math.min(100, Math.max(2, scanStatus.progress_pct || 0))}%` }"
+          />
+        </div>
+        <div class="text-[11px] font-mono text-slate-400 truncate" :title="scanStatus.current_path">
+          当前文件：{{ scanStatus.current_path }}
+        </div>
       </div>
     </div>
 

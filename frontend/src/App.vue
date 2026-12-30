@@ -98,7 +98,8 @@ onUnmounted(() => {
               :class="scanStatus?.is_scanning || (stats?.queued ?? 0) > 0 ? 'text-emerald-400 animate-pulse' : 'text-slate-400'"
             />
             <span v-if="scanStatus?.is_scanning">
-              扫描中: {{ scanStatus.scanned_files }}
+              扫描中: {{ scanStatus.counting_done ? `${scanStatus.progress_pct}%` : '' }}
+              ({{ scanStatus.scanned_files }}/{{ scanStatus.total_files || '?' }})
             </span>
             <span v-else-if="stats">
               图库 {{ stats.tagged_media }}/{{ stats.total_media }} · 队列 {{ stats.queued + stats.leased }}

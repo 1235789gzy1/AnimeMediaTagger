@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +30,9 @@ class ScanState:
         self.lock = threading.Lock()
         self.is_scanning = False
         self.scanned_files = 0
+        self.total_files = 0
+        self.counting_done = False
+        self.started_at = 0.0
         self.cache_hits = 0
         self.new_contents = 0
         self.incomplete_files = 0
@@ -38,9 +42,21 @@ class ScanState:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
+            denom = max(self.total_files, self.scanned_files)
+            progress_pct = round(min(100.0, (self.scanned_files / denom) * 100.0), 1) if denom > 0 else 0.0
+            elapsed = max(0.001, time.monotonic() - self.started_at) if self.started_at > 0 else 0.0
+            speed_fps = round(self.scanned_files / elapsed, 1) if (self.is_scanning and elapsed > 0.2) else 0.0
+            eta_sec: int | None = None
+            if self.is_scanning and self.counting_done and speed_fps >= 0.5 and denom > self.scanned_files:
+                eta_sec = int((denom - self.scanned_files) / speed_fps)
             return {
                 "is_scanning": self.is_scanning,
                 "scanned_files": self.scanned_files,
+                "total_files": denom,
+                "counting_done": self.counting_done,
+                "progress_pct": progress_pct,
+                "speed_fps": speed_fps,
+                "eta_sec": eta_sec,
                 "cache_hits": self.cache_hits,
                 "new_contents": self.new_contents,
                 "incomplete_files": self.incomplete_files,
@@ -352,12 +368,16 @@ def run_scan_roots(
             return {"ok": False, "message": "已有扫描任务正在运行中"}
         scan_state.is_scanning = True
         scan_state.scanned_files = 0
+        scan_state.total_files = 0
+        scan_state.counting_done = False
+        scan_state.started_at = time.monotonic()
         scan_state.cache_hits = 0
         scan_state.new_contents = 0
         scan_state.incomplete_files = 0
         scan_state.removed_locations = 0
         scan_state.current_path = ""
 
+    count_stop = threading.Event()
     db = SessionLocal()
     try:
         refresh_volume_online_status(db)
@@ -370,6 +390,58 @@ def run_scan_roots(
             and (root_ids is None or r.id in root_ids)
             and (not library_type or library_type == "all" or (r.library_type or "anime") == library_type)
         ]
+
+        # Lightweight background pre-counter (pure os.scandir d_type + ext check, ZERO stat/DB/disk read!)
+        count_specs = [(normalize_path(r.path), bool(r.scan_subdirs), r.ignore_patterns or "") for r in included_roots if Path(r.path).exists()]
+
+        def _bg_count_total() -> None:
+            total_acc = 0
+            pending_flush = 0
+            for nr, subdirs_ok, ign_pat in count_specs:
+                if count_stop.is_set():
+                    return
+                stack = [nr]
+                while stack and not count_stop.is_set():
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            for ent in it:
+                                nm = ent.name
+                                if nm.startswith("."):
+                                    continue
+                                try:
+                                    is_d = ent.is_dir(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if is_d:
+                                    if not subdirs_ok:
+                                        continue
+                                    if nm in ("$RECYCLE.BIN", "System Volume Information", "@eaDir", "#recycle"):
+                                        continue
+                                    sn = normalize_path(ent.path)
+                                    if any(_is_under(sn, ex) for ex in excluded_paths):
+                                        continue
+                                    stack.append(sn)
+                                    continue
+                                if classify_media_type(nm) is None:
+                                    continue
+                                if ign_pat:
+                                    rel = os.path.relpath(ent.path, nr)
+                                    if _matches_ignore(nm, rel, ign_pat):
+                                        continue
+                                total_acc += 1
+                                pending_flush += 1
+                                if pending_flush >= 500:
+                                    with scan_state.lock:
+                                        scan_state.total_files = total_acc
+                                    pending_flush = 0
+                    except OSError:
+                        continue
+            with scan_state.lock:
+                scan_state.total_files = total_acc
+                scan_state.counting_done = True
+
+        threading.Thread(target=_bg_count_total, daemon=True, name="amt-scan-counter").start()
 
         for root in included_roots:
             root_path = Path(root.path)
@@ -524,6 +596,7 @@ def run_scan_roots(
             db.commit()
 
     finally:
+        count_stop.set()
         db.close()
         with scan_state.lock:
             scan_state.is_scanning = False

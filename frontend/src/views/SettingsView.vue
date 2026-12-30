@@ -31,6 +31,34 @@ const newAliasZh = ref('')
 const newAliasCat = ref('character')
 const pickerField = ref<'cache_dir' | 'models_dir' | 'meme_dir' | null>(null)
 const msg = ref('')
+const restarting = ref(false)
+
+async function restartBackendService() {
+  if (!confirm('确定重启后端服务吗？\n系统会先安全卸载外接盘并重启容器（约 2~3 秒恢复），重启期间页面会自动等待重连。')) return
+  restarting.value = true
+  msg.value = '正在安全重启后端服务，等待恢复中...'
+  try {
+    await api.restartBackend()
+  } catch {
+    // Expected if connection drops immediately
+  }
+  const deadline = Date.now() + 30000
+  const poll = async () => {
+    if (Date.now() > deadline) {
+      restarting.value = false
+      msg.value = '等待超时，请手动刷新页面检查服务状态。'
+      return
+    }
+    try {
+      await api.getAuthStatus()
+      msg.value = '后端已重启恢复！正在刷新页面...'
+      window.location.reload()
+    } catch {
+      window.setTimeout(poll, 1200)
+    }
+  }
+  window.setTimeout(poll, 1800)
+}
 
 async function loadAll() {
   // Load settings & aliases first so page renders immediately; load storage stats independently
@@ -183,6 +211,15 @@ onMounted(loadAll)
           <Database class="h-4 w-4 text-sky-400" /> Tag / 向量库 / 缩略图缓存与设备痕迹管理
         </div>
         <div class="flex flex-wrap gap-2">
+          <button
+            class="btn-secondary text-xs py-1 border-amber-500/40 text-amber-200 hover:bg-amber-950/50"
+            :disabled="restarting"
+            title="安全卸载外接盘并重启 master 容器以加载最新后端代码"
+            @click="restartBackendService"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="restarting ? 'animate-spin' : ''" />
+            {{ restarting ? '重启恢复中...' : '重启后端服务' }}
+          </button>
           <button class="btn-secondary text-xs py-1" @click="loadAll">
             <RefreshCw class="h-3.5 w-3.5" /> 刷新统计
           </button>

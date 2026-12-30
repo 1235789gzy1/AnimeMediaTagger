@@ -287,4 +287,7 @@ export const api = {
   getStorageStats() {
     return req('/api/settings/storage-stats')
   },
+  restartBackend() {
+    return req('/api/settings/restart-backend', { method: 'POST' })
+  },
 }

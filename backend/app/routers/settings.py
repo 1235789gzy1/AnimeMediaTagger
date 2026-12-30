@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import signal
+import threading
 import time
 from pathlib import Path
 from fastapi import APIRouter, Depends, Query
@@ -189,3 +191,14 @@ def get_storage_stats(refresh: bool = False, db: Session = Depends(get_db)):
         "cache_dir": str(cache_dir),
         "volumes": vol_list,
     }
+
+
+@router.post("/restart-backend", dependencies=[Depends(require_admin)])
+def restart_backend():
+    """Gracefully terminate the backend process so Docker (restart: unless-stopped) restarts it cleanly."""
+    def _delayed_sigterm():
+        time.sleep(0.4)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=_delayed_sigterm, daemon=True, name="amt-graceful-restart").start()
+    return {"ok": True, "message": "后端正在安全卸载外接盘并重启，预计 2~3 秒后恢复..."}

@@ -608,16 +608,19 @@ def run_scan_roots(
 
 def prune_untracked_locations(db: Session, target_prefix: str | None = None) -> int:
     """
-    Remove FileLocation rows that are no longer covered by any active included ScanRoot,
+    Remove FileLocation rows that are no longer covered by any active included ScanRoot
+    (or that fall inside an explicitly excluded ScanRoot), cancel their pending inference tasks,
     and immediately mark their unreferenced MediaContent rows as orphaned so GC can reclaim them.
     """
-    active_roots = [
-        normalize_path(r.path).rstrip("/")
-        for r in db.query(ScanRoot).filter(ScanRoot.included == True).all()
-    ]
+    all_roots = db.query(ScanRoot).all()
+    active_roots = [normalize_path(r.path).rstrip("/") for r in all_roots if r.included]
+    excluded_roots = [normalize_path(r.path).rstrip("/") for r in all_roots if not r.included]
 
     def _is_covered(file_path: str) -> bool:
         fp = normalize_path(file_path)
+        for ex in excluded_roots:
+            if fp == ex or fp.startswith(ex + "/"):
+                return False
         for rp in active_roots:
             if fp == rp or fp.startswith(rp + "/"):
                 return True
@@ -646,6 +649,20 @@ def prune_untracked_locations(db: Session, target_prefix: str | None = None) -> 
     if removed > 0:
         db.flush()
         _mark_orphaned_if_unreferenced(db, affected_hashes)
+        # Cancel pending inference tasks for newly-orphaned contents so Worker stops tagging them immediately
+        orphaned_hashes = [
+            h
+            for (h,) in db.query(MediaContent.content_hash)
+            .filter(MediaContent.content_hash.in_(list(affected_hashes)), MediaContent.orphaned_at.is_not(None))
+            .all()
+        ]
+        if orphaned_hashes:
+            for i in range(0, len(orphaned_hashes), 500):
+                chunk = orphaned_hashes[i : i + 500]
+                db.query(TaskItem).filter(
+                    TaskItem.content_hash.in_(chunk),
+                    TaskItem.status.in_(["queued", "leased"]),
+                ).delete(synchronize_session=False)
         db.commit()
     return removed
 

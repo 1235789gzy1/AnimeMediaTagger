@@ -92,6 +92,8 @@ def create_scan_root(req: ScanRootCreate, db: Session = Depends(get_db)):
     db.add(root)
     db.commit()
     db.refresh(root)
+    if not root.included:
+        prune_untracked_locations(db, target_prefix=root.path)
     watcher_manager.reload_watches()
     return {"ok": True, "id": root.id, "library_type": lib_type}
 
@@ -104,6 +106,8 @@ def update_scan_root(root_id: int, req: ScanRootUpdate, db: Session = Depends(ge
     for field, val in req.model_dump(exclude_none=True).items():
         setattr(root, field, val)
     db.commit()
+    if not root.included:
+        prune_untracked_locations(db, target_prefix=root.path)
     watcher_manager.reload_watches()
     return {"ok": True}
 

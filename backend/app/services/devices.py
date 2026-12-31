@@ -225,6 +225,48 @@ def unmount_external_device(mount_point: str) -> dict[str, Any]:
     return {"ok": True, "mount_point": mount_point}
 
 
+def auto_mount_known_volumes(known_paths: set[str]) -> list[str]:
+    """
+    On backend startup, automatically mount any connected unmounted external partition
+    whose label/device name matches a previously indexed Volume or ScanRoot under /mnt/amt_external/.
+    """
+    if os.name == "nt" or not known_paths:
+        return []
+
+    base_prefix = str(EXTERNAL_MOUNT_BASE).rstrip("/") + "/"
+    wanted_names: set[str] = set()
+    for raw in known_paths:
+        p = str(raw or "").strip()
+        if p.startswith(base_prefix):
+            rest = p[len(base_prefix) :].split("/", 1)[0].strip()
+            if rest:
+                wanted_names.add(rest)
+
+    if not wanted_names:
+        return []
+
+    dev_info = list_block_devices()
+    mounted_list: list[str] = []
+    for d in dev_info.get("devices") or []:
+        if d.get("mounted"):
+            continue
+        dev_path = str(d.get("device_path") or "")
+        if not dev_path.startswith("/dev/"):
+            continue
+        label = str(d.get("label") or "").replace("/", "_").replace("..", "").strip()
+        dev_name = Path(dev_path).name
+        matched = label if (label and label in wanted_names) else (dev_name if dev_name in wanted_names else "")
+        if not matched:
+            continue
+        target = EXTERNAL_MOUNT_BASE / matched
+        if os.path.ismount(str(target)):
+            continue
+        res = mount_external_device(dev_path, mount_name=matched, read_only=False)
+        if res.get("ok"):
+            mounted_list.append(str(res.get("mount_point") or target))
+    return mounted_list
+
+
 def unmount_all_external_devices() -> list[str]:
     """
     Gracefully unmount every active mount under /mnt/amt_external/* on container shutdown/restart

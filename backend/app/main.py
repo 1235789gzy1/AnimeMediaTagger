@@ -73,6 +73,21 @@ async def lifespan(_app: FastAPI):
                 changed = True
         if changed:
             db.commit()
+
+        # Auto-mount any connected external drive that matches an already-indexed Volume or ScanRoot
+        try:
+            from .models import Volume
+            from .services.devices import auto_mount_known_volumes
+            from .services.scanner import refresh_volume_online_status
+
+            known_paths = {r.path for r in db.query(ScanRoot).all() if r.path}
+            known_paths.update({v.mount_point for v in db.query(Volume).all() if v.mount_point})
+            auto_mounted = auto_mount_known_volumes(known_paths)
+            if auto_mounted:
+                logging.getLogger(__name__).info("Auto-mounted known external volumes on startup: %s", auto_mounted)
+                refresh_volume_online_status(db)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Auto-mount on startup skipped: %s", exc)
     finally:
         db.close()
 

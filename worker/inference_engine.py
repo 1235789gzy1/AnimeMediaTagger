@@ -177,6 +177,7 @@ class WorkerInferenceEngine:
             os.environ["HF_ENDPOINT"] = hf_endpoint
         self._sessions: dict[str, ort.InferenceSession] = {}
         self._tag_tables: dict[str, list[tuple[str, str]]] = {}
+        self._ocr_engine: Any = None
 
     def select_providers(self) -> tuple[list[Any], str]:
         avail = ort.get_available_providers()
@@ -430,3 +431,42 @@ class WorkerInferenceEngine:
                 scores[orig_idx] = round(ai_prob, 4)
 
         return scores
+
+    def _get_ocr_engine(self) -> Any:
+        if self._ocr_engine is not None:
+            return self._ocr_engine
+        from rapidocr_onnxruntime import RapidOCR
+
+        _, dev_kind = self.select_providers()
+        use_cuda = dev_kind == "cuda"
+        try:
+            print(f"[Worker] 正在加载 RapidOCR 识字引擎 (cuda={use_cuda})...")
+            self._ocr_engine = RapidOCR(det_use_cuda=use_cuda, cls_use_cuda=use_cuda, rec_use_cuda=use_cuda)
+        except Exception as exc:
+            print(f"[Worker] RapidOCR CUDA 初始化失败 ({exc})，自动回退 CPU 模式")
+            self._ocr_engine = RapidOCR()
+        return self._ocr_engine
+
+    def infer_ocr_batch(self, batch_images: list[list[Image.Image]]) -> list[str]:
+        """Run RapidOCR on a batch of images (GPU/CPU on Worker, zero NAS CPU load)."""
+        if not batch_images:
+            return []
+        ocr = self._get_ocr_engine()
+        texts: list[str] = []
+        for frames in batch_images:
+            if not frames:
+                texts.append("")
+                continue
+            try:
+                im = frames[len(frames) // 2].convert("RGB")
+                # RapidOCR accepts BGR numpy array directly
+                arr = np.asarray(im, dtype=np.uint8)[:, :, ::-1]
+                res, _ = ocr(arr)
+                if not res:
+                    texts.append("")
+                else:
+                    lines = [str(r[1]).strip() for r in res if len(r) >= 2 and str(r[1]).strip()]
+                    texts.append(" ".join(lines)[:1000])
+            except Exception:
+                texts.append("")
+        return texts

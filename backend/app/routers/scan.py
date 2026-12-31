@@ -225,7 +225,30 @@ def api_unmount_device(req: UnmountDeviceRequest, db: Session = Depends(get_db))
 
 
 @router.get("/ocr-status")
-def get_ocr_status():
+def get_ocr_status(db: Session = Depends(get_db)):
+    from sqlalchemy import func
+    from ..models import TaskItem
+
+    pending = (
+        db.query(func.count(TaskItem.id))
+        .filter(TaskItem.task_type == "ocr", TaskItem.status.in_(["queued", "leased"]))
+        .scalar()
+        or 0
+    )
+    if pending > 0:
+        done_cnt = (
+            db.query(func.count(TaskItem.id))
+            .filter(TaskItem.task_type == "ocr", TaskItem.status == "done")
+            .scalar()
+            or 0
+        )
+        return {
+            "running": True,
+            "processed": int(done_cnt),
+            "total": int(done_cnt + pending),
+            "matched": int(_ocr_job.get("matched", 0)),
+            "message": f"OCR 识字任务已派发至局域网 GPU Worker 队列（剩余 {pending} 张）...",
+        }
     return dict(_ocr_job)
 
 
@@ -236,8 +259,8 @@ def trigger_ocr_backfill(
     force_rescan: bool = Query(False),
     db: Session = Depends(get_db),
 ):
-    if _ocr_job["running"]:
-        return {"ok": False, "message": "OCR 识字任务已在运行中"}
+    from sqlalchemy import or_
+    from ..models import TaskItem
 
     target_dirs: list[str] = []
     if dir_prefix.strip():
@@ -252,50 +275,45 @@ def trigger_ocr_backfill(
     if not target_dirs:
         raise HTTPException(400, "请先在扫描列表中为表情包/搞笑目录开启「OCR 识字」开关，或指定一个目录。")
 
-    _ocr_job.update({"running": True, "processed": 0, "total": 0, "matched": 0, "message": "准备扫描..."})
+    # Filter directly in SQL by target_dirs prefixes to avoid loading 280k+ unrelated rows!
+    dir_clauses = [FileLocation.file_path.ilike(f"{d}%") for d in target_dirs]
+    q = (
+        db.query(MediaContent.content_hash)
+        .join(FileLocation, FileLocation.content_hash == MediaContent.content_hash)
+        .filter(
+            FileLocation.is_deleted == False,
+            MediaContent.status != "incomplete",
+            or_(*dir_clauses),
+        )
+        .distinct()
+    )
+    if not force_rescan:
+        q = q.filter(or_(MediaContent.ocr_text.is_(None), MediaContent.ocr_text == ""))
 
-    def _job():
-        sess = SessionLocal()
-        try:
-            rows = (
-                sess.query(FileLocation, MediaContent)
-                .join(MediaContent, FileLocation.content_hash == MediaContent.content_hash)
-                .filter(FileLocation.is_deleted == False, MediaContent.status != "incomplete")
-                .all()
+    target_hashes = [h for (h,) in q.all()]
+    existing_q = {
+        h
+        for (h,) in db.query(TaskItem.content_hash)
+        .filter(TaskItem.task_type == "ocr", TaskItem.status.in_(["queued", "leased"]))
+        .all()
+    }
+    to_add = [h for h in target_hashes if h not in existing_q]
+    for i in range(0, len(to_add), 2000):
+        batch_rows = [
+            TaskItem(
+                content_hash=h,
+                task_type="ocr",
+                model_id="rapidocr-v4",
+                priority=65,
+                status="queued",
             )
-            todo: list[tuple[str, str]] = []
-            seen_h: set[str] = set()
-            for loc, mc in rows:
-                if mc.content_hash in seen_h:
-                    continue
-                if not is_path_protected(loc.file_path, target_dirs):
-                    continue
-                if not force_rescan and (mc.ocr_text or "").strip():
-                    continue
-                if Path(loc.file_path).exists():
-                    seen_h.add(mc.content_hash)
-                    todo.append((mc.content_hash, loc.file_path))
+            for h in to_add[i : i + 2000]
+        ]
+        db.bulk_save_objects(batch_rows)
+        db.commit()
 
-            _ocr_job["total"] = len(todo)
-            _ocr_job["message"] = f"正在对 {len(todo)} 张图片执行 RapidOCR 识字..."
-
-            for h, fp in todo:
-                txt = ocr_engine.extract_text(fp)
-                mc = sess.get(MediaContent, h)
-                if mc is not None:
-                    mc.ocr_text = txt
-                    if txt:
-                        _ocr_job["matched"] += 1
-                _ocr_job["processed"] += 1
-                if _ocr_job["processed"] % 10 == 0:
-                    sess.commit()
-            sess.commit()
-            _ocr_job["message"] = f"OCR 完成！共处理 {_ocr_job['processed']} 张，识别到文字 {_ocr_job['matched']} 张。"
-        except Exception as exc:
-            _ocr_job["message"] = f"OCR 异常: {exc}"
-        finally:
-            _ocr_job["running"] = False
-            sess.close()
-
-    threading.Thread(target=_job, daemon=True, name="amt-ocr").start()
-    return {"ok": True, "message": "已启动后台 RapidOCR 识字任务"}
+    return {
+        "ok": True,
+        "queued": len(to_add),
+        "message": f"已将 {len(to_add)} 张图片的 OCR 识字任务加入队列，交由局域网 GPU 节点高速处理（NAS 零 CPU 占用）！",
+    }

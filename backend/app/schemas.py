@@ -208,6 +208,7 @@ class WorkerResultItem(BaseModel):
     embedding: list[float] | None = None
     embedding_model: str | None = None
     ai_score: float | None = None
+    ocr_text: str | None = None
     error: str | None = None
 
 

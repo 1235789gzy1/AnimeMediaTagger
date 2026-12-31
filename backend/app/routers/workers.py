@@ -161,6 +161,17 @@ def worker_submit_results(req: WorkerSubmitRequest, db: Session = Depends(get_db
             accepted += 1
             continue
 
+        if task.task_type == "ocr":
+            from ..models import MediaContent
+
+            mc = db.get(MediaContent, item.content_hash)
+            if mc is not None and item.ocr_text is not None:
+                mc.ocr_text = item.ocr_text.strip()
+            task.status = "done"
+            task.error_message = None
+            accepted += 1
+            continue
+
         apply_inference_results(
             db,
             content_hash=item.content_hash,

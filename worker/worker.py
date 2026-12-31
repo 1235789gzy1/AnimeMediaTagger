@@ -409,6 +409,31 @@ def main() -> None:
                     by_model[(ttype, mid)].append((task, imgs))
 
             for (ttype, mid), group in by_model.items():
+                if ttype == "ocr":
+                    try:
+                        texts = engine.infer_ocr_batch([imgs for _, imgs in group])
+                        for (task, _), txt in zip(group, texts):
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": mid,
+                                    "ocr_text": txt,
+                                }
+                            )
+                    except Exception as exc:
+                        print(f"[Worker] 批量 OCR 识字失败: {exc}")
+                        for task, _ in group:
+                            results.append(
+                                {
+                                    "task_id": task["task_id"],
+                                    "content_hash": task["content_hash"],
+                                    "model_id": mid,
+                                    "error": str(exc),
+                                }
+                            )
+                    continue
+
                 if ttype == "ai_detect":
                     try:
                         scores = engine.infer_ai_score_batch(

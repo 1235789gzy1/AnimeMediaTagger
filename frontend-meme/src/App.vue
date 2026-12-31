@@ -381,7 +381,7 @@ async function loadMemeFolders() {
   try {
     const [r, s, o] = await Promise.all([
       fetch('/api/scan/roots?library_type=meme', { credentials: 'include' }).then((x) => x.json()),
-      fetch('/api/scan/status', { credentials: 'include' }).then((x) => x.json()),
+      fetch('/api/scan/status?library_type=meme', { credentials: 'include' }).then((x) => x.json()),
       fetch('/api/scan/ocr-status', { credentials: 'include' }).then((x) => x.json()),
     ])
     memeRoots.value = r.roots || []
@@ -907,7 +907,12 @@ onUnmounted(() => {
           <div class="space-y-1">
             <div class="text-sm font-semibold text-white">表情包专属目录管理（与主二次元图库完全隔离）</div>
             <div v-if="scanStatus?.is_scanning" class="text-xs font-mono text-emerald-300">
-              正在扫描：已处理 {{ scanStatus.scanned_files }} 个 · {{ scanStatus.current_path }}
+              正在扫描表情包：{{ scanStatus.scanned_files }} / {{ scanStatus.total_files || '?' }}
+              <span v-if="scanStatus.counting_done"> ({{ scanStatus.progress_pct }}%)</span>
+              · {{ scanStatus.current_path }}
+            </div>
+            <div v-else-if="scanStatus?.queued_scans > 0" class="text-xs text-amber-300">
+              已加入扫描队列（待后台其他扫描结束后自动开始，无需重复点击）
             </div>
             <div v-else-if="ocrStatus?.running" class="text-xs font-mono text-sky-300">
               正在 OCR 识字：{{ ocrStatus.processed }} / {{ ocrStatus.total }}（识别到文字 {{ ocrStatus.matched }} 张）
@@ -919,10 +924,10 @@ onUnmounted(() => {
           <div class="flex flex-wrap gap-2 text-xs">
             <button
               class="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
-              :disabled="memeRoots.length === 0 || scanStatus?.is_scanning"
+              :disabled="memeRoots.length === 0"
               @click="startMemeScan()"
             >
-              <Play class="h-3.5 w-3.5" /> 扫描表情包目录
+              <Play class="h-3.5 w-3.5" /> {{ scanStatus?.is_scanning ? '扫描进行中...' : scanStatus?.queued_scans > 0 ? '已排队等待扫描' : '扫描表情包目录' }}
             </button>
             <button
               class="inline-flex items-center gap-1.5 rounded-xl border border-sky-600/60 bg-sky-950/60 px-3.5 py-2 font-medium text-sky-200 hover:bg-sky-900/60 disabled:opacity-40"

@@ -159,25 +159,33 @@ def remove_volume_records(
 
 @router.post("/start")
 def start_scan(req: ScanTriggerRequest):
+    spec = {
+        "root_ids": req.root_ids,
+        "enqueue_untagged": req.enqueue_untagged,
+        "priority": req.priority,
+        "library_type": req.library_type,
+    }
     if scan_state.is_scanning:
-        return {"ok": False, "message": "扫描正在进行中"}
+        added, qlen = scan_state.enqueue_scan(spec)
+        if added:
+            return {"ok": True, "queued": True, "message": f"当前有扫描任务正在运行，已加入扫描队列（待执行 {qlen} 项），完成后自动开始！"}
+        return {"ok": True, "queued": True, "message": "该扫描任务已在队列中等待执行"}
     t = threading.Thread(
         target=run_scan_roots,
-        kwargs={
-            "root_ids": req.root_ids,
-            "enqueue_untagged": req.enqueue_untagged,
-            "priority": req.priority,
-            "library_type": req.library_type,
-        },
+        kwargs=spec,
         daemon=True,
     )
     t.start()
-    return {"ok": True, "message": "扫描任务已启动"}
+    return {"ok": True, "queued": False, "message": "扫描任务已启动"}
 
 
 @router.get("/status")
-def get_scan_status():
-    return {**scan_state.snapshot(), "watcher": watcher_manager.status()}
+def get_scan_status(library_type: str = Query("all", description="anime | meme | all")):
+    snap = scan_state.snapshot(scope=library_type)
+    # Hide main library watched_paths from meme frontend for strict privacy isolation
+    if (library_type or "").strip().lower() == "meme":
+        return snap
+    return {**snap, "watcher": watcher_manager.status()}
 
 
 @router.post("/notify")

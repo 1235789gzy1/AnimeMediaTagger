@@ -29,6 +29,8 @@ class ScanState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.is_scanning = False
+        self.library_type: str = "all"
+        self.pending_scans: list[dict[str, Any]] = []
         self.scanned_files = 0
         self.total_files = 0
         self.counting_done = False
@@ -40,8 +42,50 @@ class ScanState:
         self.current_path = ""
         self.last_finished_at: str | None = None
 
-    def snapshot(self) -> dict[str, Any]:
+    def enqueue_scan(self, spec: dict[str, Any]) -> tuple[bool, int]:
+        """Queue a scan request if another scan is running; deduplicate by (library_type, root_ids)."""
         with self.lock:
+            key = (spec.get("library_type") or "all", tuple(spec.get("root_ids") or []))
+            for existing in self.pending_scans:
+                ek = (existing.get("library_type") or "all", tuple(existing.get("root_ids") or []))
+                if ek == key:
+                    return False, len(self.pending_scans)
+            self.pending_scans.append(spec)
+            return True, len(self.pending_scans)
+
+    def pop_next_scan(self) -> dict[str, Any] | None:
+        with self.lock:
+            if self.pending_scans:
+                return self.pending_scans.pop(0)
+            return None
+
+    def snapshot(self, scope: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            req_scope = (scope or "").strip().lower()
+            queued_for_scope = sum(
+                1 for s in self.pending_scans
+                if not req_scope or (s.get("library_type") or "all").lower() == req_scope
+            )
+            # Privacy isolation: never leak main/NSFW anime file paths or counts to the meme frontend!
+            if req_scope in ("anime", "meme") and self.is_scanning and self.library_type not in (req_scope, "all"):
+                return {
+                    "is_scanning": False,
+                    "other_library_scanning": True,
+                    "queued_scans": queued_for_scope,
+                    "scanned_files": 0,
+                    "total_files": 0,
+                    "counting_done": False,
+                    "progress_pct": 0.0,
+                    "speed_fps": 0.0,
+                    "eta_sec": None,
+                    "cache_hits": 0,
+                    "new_contents": 0,
+                    "incomplete_files": 0,
+                    "removed_locations": 0,
+                    "current_path": "",
+                    "last_finished_at": self.last_finished_at,
+                }
+
             denom = max(self.total_files, self.scanned_files)
             progress_pct = round(min(100.0, (self.scanned_files / denom) * 100.0), 1) if denom > 0 else 0.0
             elapsed = max(0.001, time.monotonic() - self.started_at) if self.started_at > 0 else 0.0
@@ -51,6 +95,9 @@ class ScanState:
                 eta_sec = int((denom - self.scanned_files) / speed_fps)
             return {
                 "is_scanning": self.is_scanning,
+                "other_library_scanning": False,
+                "queued_scans": queued_for_scope,
+                "library_type": self.library_type,
                 "scanned_files": self.scanned_files,
                 "total_files": denom,
                 "counting_done": self.counting_done,
@@ -367,6 +414,7 @@ def run_scan_roots(
         if scan_state.is_scanning:
             return {"ok": False, "message": "已有扫描任务正在运行中"}
         scan_state.is_scanning = True
+        scan_state.library_type = (library_type or "all").strip().lower() or "all"
         scan_state.scanned_files = 0
         scan_state.total_files = 0
         scan_state.counting_done = False
@@ -602,6 +650,16 @@ def run_scan_roots(
             scan_state.is_scanning = False
             scan_state.current_path = ""
             scan_state.last_finished_at = datetime.now(timezone.utc).isoformat()
+
+        # Automatically start next queued scan (e.g. meme scan queued while anime scan was running)
+        next_spec = scan_state.pop_next_scan()
+        if next_spec is not None:
+            threading.Thread(
+                target=run_scan_roots,
+                kwargs=next_spec,
+                daemon=True,
+                name="amt-scan-queued",
+            ).start()
 
     return {"ok": True, "summary": scan_state.snapshot()}
 

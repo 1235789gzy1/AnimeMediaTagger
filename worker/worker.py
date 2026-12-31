@@ -520,7 +520,13 @@ def main() -> None:
                 web_state["processed_total"] += len(results)
                 web_state["last_batch_sec"] = round(elapsed, 2)
                 if by_model:
-                    web_state["last_model"] = next(iter(by_model.keys()))
+                    first_ttype, first_mid = next(iter(by_model.keys()))
+                    if first_ttype == "ocr":
+                        web_state["last_model"] = f"OCR 识字 ({first_mid})"
+                    elif first_ttype == "ai_detect":
+                        web_state["last_model"] = f"AI 鉴图 ({first_mid})"
+                    else:
+                        web_state["last_model"] = first_mid
 
             submit_q.put(results)
             print(

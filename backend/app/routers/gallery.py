@@ -383,9 +383,13 @@ def search_gallery(
 
     if sort == "random":
         if seed > 0:
-            # Deterministic cross-DB (Postgres & SQLite) pseudo-random order so paging never repeats!
             s_val = int(seed) % 1000003
-            query = query.order_by(((FileLocation.id * 1103515245 + s_val * 12345) % 2147483647).asc())
+            if db.bind and db.bind.dialect.name == "postgresql":
+                # Cryptographically uniform, 100% overflow-proof seeded shuffle on PostgreSQL
+                query = query.order_by(func.md5(func.concat(FileLocation.id, "-", str(s_val))).asc())
+            else:
+                # SQLite uses 64-bit integers natively
+                query = query.order_by(((FileLocation.id * 1103515245 + s_val * 12345) % 2147483647).asc())
         else:
             query = query.order_by(func.random())
     else:

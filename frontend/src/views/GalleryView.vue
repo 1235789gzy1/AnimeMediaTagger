@@ -377,22 +377,40 @@ async function submitBatchTag() {
   batchBusy.value = true
   batchMsg.value = ''
   try {
-    const cnt = selectedHashes.value.size
-    const tagLabel = batchTagZh.value.trim() ? `${batchTagZh.value.trim()} (${batchTagEn.value.trim()})` : batchTagEn.value.trim()
+    const targetHashes = new Set(selectedHashes.value)
+    const cnt = targetHashes.size
+    const tagEn = batchTagEn.value.trim().toLowerCase()
+    const tagZh = batchTagZh.value.trim() || undefined
+    const tagLabel = tagZh ? `${tagZh} (${tagEn})` : tagEn
     await api.updateManualTags({
-      content_hashes: Array.from(selectedHashes.value),
+      content_hashes: Array.from(targetHashes),
       add_tags: [
         {
-          tag_name: batchTagEn.value.trim(),
+          tag_name: tagEn,
           category: batchTagCat.value,
-          alias_zh: batchTagZh.value.trim() || undefined,
+          alias_zh: tagZh,
         },
       ],
     })
+    // In-place optimistic update: zero page reload, preserves exact scroll position!
+    for (const it of items.value) {
+      if (!targetHashes.has(it.content_hash)) continue
+      const filtered = it.tags.filter((t) => t.tag_name !== tagEn)
+      it.tags = [
+        {
+          tag_name: tagEn,
+          alias_zh: tagZh,
+          category: batchTagCat.value,
+          confidence: 1.0,
+          source_type: 'manual_add',
+          model_id: 'manual',
+        },
+        ...filtered,
+      ]
+    }
     selectedHashes.value = new Set()
     lastBatchIdx.value = null
-    batchMsg.value = `已为 ${cnt} 张图片批量写入锁定标签「${tagLabel}」（正样本）`
-    await search()
+    batchMsg.value = `已为 ${cnt} 张图片批量写入锁定标签「${tagLabel}」（正样本，已局部更新）`
   } catch (e: any) {
     batchMsg.value = `批量打标失败：${e.message}`
   } finally {
@@ -405,20 +423,49 @@ async function submitBatchBlock() {
   batchBusy.value = true
   batchMsg.value = ''
   try {
-    const cnt = selectedHashes.value.size
-    const tagLabel = batchTagZh.value.trim() ? `${batchTagZh.value.trim()} (${batchTagEn.value.trim()})` : batchTagEn.value.trim()
+    const targetHashes = new Set(selectedHashes.value)
+    const cnt = targetHashes.size
+    const tagEn = batchTagEn.value.trim().toLowerCase()
+    const tagLabel = batchTagZh.value.trim() ? `${batchTagZh.value.trim()} (${tagEn})` : tagEn
     await api.updateManualTags({
-      content_hashes: Array.from(selectedHashes.value),
-      remove_tags: [batchTagEn.value.trim()],
+      content_hashes: Array.from(targetHashes),
+      remove_tags: [tagEn],
     })
+    // In-place optimistic update: remove blocked tag locally without reloading the whole gallery!
+    for (const it of items.value) {
+      if (!targetHashes.has(it.content_hash)) continue
+      it.tags = it.tags.filter((t) => t.tag_name !== tagEn)
+    }
     selectedHashes.value = new Set()
     lastBatchIdx.value = null
-    batchMsg.value = `已为 ${cnt} 张图片批量禁用/屏蔽「${tagLabel}」（已自动记为 OC 小模型 3× 权重纠错负样本）`
-    await search()
+    batchMsg.value = `已为 ${cnt} 张图片批量禁用/屏蔽「${tagLabel}」（已自动记为 3× 权重纠错负样本，已局部更新）`
   } catch (e: any) {
     batchMsg.value = `批量禁用失败：${e.message}`
   } finally {
     batchBusy.value = false
+  }
+}
+
+async function onViewerUpdated() {
+  // Refresh ONLY the active item in-place instead of reloading the entire 200-image grid!
+  const cur = activeItem.value
+  if (!cur) return
+  try {
+    const fresh = await api.getMediaDetail(cur.location_id)
+    const idx = items.value.findIndex((x) => x.location_id === cur.location_id)
+    if (idx >= 0) {
+      items.value[idx] = fresh
+    }
+    if (activeItem.value?.location_id === cur.location_id) {
+      activeItem.value = fresh
+    }
+  } catch {
+    // Item was deleted/moved -> remove it in-place without full reload
+    items.value = items.value.filter((x) => x.location_id !== cur.location_id)
+    total.value = Math.max(0, total.value - 1)
+    if (activeItem.value?.location_id === cur.location_id) {
+      activeItem.value = null
+    }
   }
 }
 
@@ -1033,7 +1080,7 @@ onBeforeUnmount(() => {
       @close="activeItem = null"
       @select="(it) => { activeItem = it }"
       @boundary="onViewerBoundary"
-      @updated="search()"
+      @updated="onViewerUpdated"
     />
     <FolderPickerModal
       :open="folderPickerOpen"

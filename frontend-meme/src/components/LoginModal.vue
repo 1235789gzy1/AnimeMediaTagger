@@ -107,7 +107,7 @@ async function loginWindowsHello() {
   <div
     v-if="open"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-    @click.self="emit('close')"
+    @mousedown.self="emit('close')"
   >
     <div class="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl space-y-4">
       <div class="flex items-center justify-between">

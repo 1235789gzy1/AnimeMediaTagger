@@ -12,8 +12,11 @@ export const authState = reactive({
   promptReason: '',
 })
 
+let _lastAuthCheckTs = 0
+
 export async function refreshAuthStatus() {
   try {
+    _lastAuthCheckTs = Date.now()
     const res = await api.getAuthStatus()
     authState.loaded = true
     authState.authEnabled = !!res.auth_enabled
@@ -28,5 +31,22 @@ export async function refreshAuthStatus() {
 
 export function openAuthModal(reason = '') {
   authState.promptReason = reason
+  // If opened due to a 401 unauthorized response, immediately mark session expired so login form shows!
+  if (reason) {
+    authState.authenticated = false
+  }
   authState.modalOpen = true
+  // Always re-verify live session state with backend (fixes stale state after PC sleep/wake or restart)
+  refreshAuthStatus()
+}
+
+// Re-sync auth session automatically when waking from PC sleep or returning to the browser tab
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const onWake = () => {
+    if (document.visibilityState === 'visible' && Date.now() - _lastAuthCheckTs > 15000) {
+      refreshAuthStatus()
+    }
+  }
+  document.addEventListener('visibilitychange', onWake)
+  window.addEventListener('focus', onWake)
 }

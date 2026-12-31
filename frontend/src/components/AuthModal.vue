@@ -84,7 +84,7 @@ async function doLogout() {
   <div
     v-if="authState.modalOpen"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-    @click.self="authState.modalOpen = false"
+    @mousedown.self="authState.modalOpen = false"
   >
     <div class="card w-full max-w-md overflow-hidden shadow-2xl">
       <div class="flex items-center justify-between border-b border-slate-800 px-4 py-3">

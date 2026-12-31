@@ -229,7 +229,9 @@ def main() -> None:
             print(f"[Worker] 监控台端口 {args.web_port} 占用 ({exc})，已跳过 Web 监控台")
 
     # trust_env=False: never route LAN 192.168.x.x requests through Windows Clash/v2ray system proxy!
-    client = httpx.Client(timeout=120.0, trust_env=False)
+    # max_keepalive_connections=0: avoid stale half-closed Uvicorn 5s keep-alive sockets ("Server disconnected without sending a response")
+    _lan_limits = httpx.Limits(max_keepalive_connections=0, max_connections=10)
+    client = httpx.Client(timeout=120.0, trust_env=False, limits=_lan_limits)
 
     # Register loop until master is reachable (always reads live web_state["server"] so Web UI IP edits take effect!)
     control = {
@@ -255,7 +257,7 @@ def main() -> None:
     submit_q: queue.Queue = queue.Queue(maxsize=4)
 
     def _prefetch_loop() -> None:
-        pull_client = httpx.Client(timeout=120.0, trust_env=False)
+        pull_client = httpx.Client(timeout=120.0, trust_env=False, limits=_lan_limits)
         try:
             while not stop_event.is_set():
                 with state_lock:
@@ -299,21 +301,26 @@ def main() -> None:
             pull_client.close()
 
     def _submit_loop() -> None:
-        sub_client = httpx.Client(timeout=120.0, trust_env=False)
+        sub_client = httpx.Client(timeout=120.0, trust_env=False, limits=_lan_limits)
         try:
             while not stop_event.is_set() or not submit_q.empty():
                 try:
                     results = submit_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                try:
-                    sub = sub_client.post(
-                        f"{_get_server()}/api/workers/submit",
-                        json={"worker_id": args.worker_id, "results": results},
-                    )
-                    sub.raise_for_status()
-                except Exception as exc:
-                    print(f"[Worker] 异步提交结果失败: {exc}")
+                for attempt in range(3):
+                    try:
+                        sub = sub_client.post(
+                            f"{_get_server()}/api/workers/submit",
+                            json={"worker_id": args.worker_id, "results": results},
+                        )
+                        sub.raise_for_status()
+                        break
+                    except Exception as exc:
+                        if attempt < 2:
+                            time.sleep(1.0)
+                        else:
+                            print(f"[Worker] 异步提交结果失败(已重试3次): {exc}")
         finally:
             sub_client.close()
 

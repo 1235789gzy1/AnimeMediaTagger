@@ -464,18 +464,29 @@ class WorkerInferenceEngine:
         return self._ocr_engine
 
     def infer_ocr_batch(self, batch_images: list[list[Image.Image]]) -> list[str]:
-        """Run RapidOCR on GPU (CUDA) with clean VRAM isolation."""
+        """
+        Run RapidOCR on GPU (CUDA) with fixed 512x512 letterbox canvas.
+        Fixed input resolution prevents ONNX Runtime CUDA BFC arena from fragmenting
+        across hundreds of dynamic meme aspect ratios and ballooning to 6GB VRAM!
+        """
         if not batch_images:
             return []
         ocr = self._get_ocr_engine()
         texts: list[str] = []
+        target = 512
         for frames in batch_images:
             if not frames:
                 texts.append("")
                 continue
             try:
                 im = frames[len(frames) // 2].convert("RGB")
-                arr = np.asarray(im, dtype=np.uint8)[:, :, ::-1]
+                w, h = im.size
+                scale = min(target / max(1, w), target / max(1, h))
+                nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+                resized = im.resize((nw, nh), Image.Resampling.BILINEAR)
+                canvas = Image.new("RGB", (target, target), (255, 255, 255))
+                canvas.paste(resized, (0, 0))
+                arr = np.asarray(canvas, dtype=np.uint8)[:, :, ::-1]
                 res, _ = ocr(arr)
                 if not res:
                     texts.append("")

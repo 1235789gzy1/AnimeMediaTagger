@@ -225,11 +225,13 @@ class WorkerInferenceEngine:
             meta = KNOWN_REPOS.get(model_id)
             return self._sessions[model_id], self._tag_tables[model_id], int(meta["input_size"]) if meta else 448
 
-        # Evict any other loaded GPU ONNX session before loading a new model so 6GB VRAM cards never spill to shared RAM!
-        if self._sessions:
-            old_keys = list(self._sessions.keys())
+        # Evict any other loaded GPU ONNX session (or OCR CUDA session) before loading a new model
+        # so 6GB VRAM cards NEVER stack two models into shared RAM!
+        if self._sessions or self._ocr_engine is not None:
+            old_keys = list(self._sessions.keys()) + (["rapidocr"] if self._ocr_engine is not None else [])
             print(f"[Worker] 切换模型，先释放旧显存会话: {old_keys}")
             self._sessions.clear()
+            self._ocr_engine = None
             gc.collect()
 
         onnx_path, csv_path, input_size = self._ensure_model_files(model_id)
@@ -445,34 +447,41 @@ class WorkerInferenceEngine:
             return self._ocr_engine
         from rapidocr_onnxruntime import RapidOCR
 
-        # Run RapidOCR on multi-core Worker CPU (0 VRAM!) so it NEVER collides with 6GB GPU tagger/ViT VRAM
-        # and avoids per-crop CUDA launch overhead on small memes.
-        print("[Worker] 正在加载 RapidOCR 识字引擎 (Worker 多核 CPU 模式，0 显存占用)...")
-        self._ocr_engine = RapidOCR(det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False)
+        # Free any loaded tagger/ViT GPU session first so RapidOCR gets clean, uncontested CUDA VRAM (~400MB)
+        if self._sessions:
+            print(f"[Worker] 切换至 OCR，先释放旧显存会话: {list(self._sessions.keys())}")
+            self._sessions.clear()
+            gc.collect()
+
+        _, dev_kind = self.select_providers()
+        use_cuda = dev_kind == "cuda"
+        try:
+            print(f"[Worker] 正在加载 RapidOCR 识字引擎 (cuda={use_cuda})...")
+            self._ocr_engine = RapidOCR(det_use_cuda=use_cuda, cls_use_cuda=use_cuda, rec_use_cuda=use_cuda)
+        except Exception as exc:
+            print(f"[Worker] RapidOCR CUDA 初始化失败 ({exc})，自动回退 CPU 模式")
+            self._ocr_engine = RapidOCR()
         return self._ocr_engine
 
     def infer_ocr_batch(self, batch_images: list[list[Image.Image]]) -> list[str]:
-        """Run RapidOCR in parallel on Worker CPU (0 VRAM, zero NAS CPU load)."""
+        """Run RapidOCR on GPU (CUDA) with clean VRAM isolation."""
         if not batch_images:
             return []
         ocr = self._get_ocr_engine()
-
-        def _ocr_one(frames: list[Image.Image]) -> str:
+        texts: list[str] = []
+        for frames in batch_images:
             if not frames:
-                return ""
+                texts.append("")
+                continue
             try:
                 im = frames[len(frames) // 2].convert("RGB")
                 arr = np.asarray(im, dtype=np.uint8)[:, :, ::-1]
                 res, _ = ocr(arr)
                 if not res:
-                    return ""
-                lines = [str(r[1]).strip() for r in res if len(r) >= 2 and str(r[1]).strip()]
-                return " ".join(lines)[:1000]
+                    texts.append("")
+                else:
+                    lines = [str(r[1]).strip() for r in res if len(r) >= 2 and str(r[1]).strip()]
+                    texts.append(" ".join(lines)[:1000])
             except Exception:
-                return ""
-
-        workers = min(4, max(1, len(batch_images)))
-        if workers == 1:
-            return [_ocr_one(f) for f in batch_images]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(_ocr_one, batch_images))
+                texts.append("")
+        return texts

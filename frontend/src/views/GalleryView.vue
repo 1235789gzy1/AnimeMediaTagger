@@ -762,9 +762,13 @@ onBeforeUnmount(() => {
           <span v-if="excludeDirs.length === 0" class="text-[11px] text-slate-500">未设置排除目录</span>
         </div>
       </div>
+    </div>
 
-      <!-- Batch Manual Tagging & Blocking Bar (with Shift+Click Range Select & Prioritized Autocomplete) -->
-      <div v-if="batchMode" class="relative space-y-2 rounded-lg border border-emerald-700/50 bg-emerald-950/30 p-2.5">
+    <!-- Sticky Floating Batch Manual Tagging & Blocking Bar (stays pinned at top while scrolling!) -->
+    <div
+      v-if="batchMode"
+      class="sticky top-14 z-20 space-y-2 rounded-xl border border-emerald-500/60 bg-surface-900/95 p-3 shadow-2xl backdrop-blur-md"
+    >
         <div class="flex flex-wrap items-center gap-2">
           <Tag class="h-4 w-4 text-emerald-400" />
           <span class="text-xs text-emerald-200 font-medium">已选 {{ selectedHashes.size }} 张：</span>
@@ -840,13 +844,13 @@ onBeforeUnmount(() => {
           <button class="btn-secondary text-xs py-1" @click="selectAllCurrentPage">全选本页</button>
           <button class="btn-secondary text-xs py-1" @click="invertCurrentPageSelection">反选本页</button>
           <button class="btn-secondary text-xs py-1" @click="selectedHashes = new Set(); lastBatchIdx = null">清空</button>
+          <button class="btn-secondary text-xs py-1 text-slate-400 hover:text-white" @click="batchMode = false">退出批量</button>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
           <span>快捷操作：先点击一张图片，再按住 <kbd class="rounded border border-slate-700 bg-surface-950 px-1 py-0.5 font-mono text-slate-200">Shift</kbd> 点击另一张即可区间连选；操作完成后会保留标签名方便翻页继续打标/禁用。</span>
           <span v-if="batchMsg" class="text-emerald-300 font-medium">{{ batchMsg }}</span>
         </div>
       </div>
-    </div>
 
     <!-- Result Meta & Full Pagination Bar -->
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-1">

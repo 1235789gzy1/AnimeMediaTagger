@@ -4,13 +4,72 @@ import csv
 import gzip
 import json
 import logging
+import threading
+import time
 from pathlib import Path
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from ..database import SessionLocal
 from ..models import MediaTag, TagAlias
 
 logger = logging.getLogger(__name__)
+
+# In-memory tag frequency cache so autocomplete NEVER full-scans 14M+ media_tags rows on keystrokes!
+_TAG_CACHE_LOCK = threading.Lock()
+_TAG_CACHE_TS: float = 0.0
+_TAG_CACHE_REFRESHING: bool = False
+_MANUAL_TAG_CACHE: list[tuple[str, str, int]] = []  # (tag_name, category, cnt)
+_AI_TAG_CACHE: list[tuple[str, str, int]] = []      # (tag_name, category, cnt)
+
+
+def _refresh_tag_freq_bg() -> None:
+    global _TAG_CACHE_TS, _TAG_CACHE_REFRESHING, _MANUAL_TAG_CACHE, _AI_TAG_CACHE
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(
+                MediaTag.tag_name,
+                MediaTag.category,
+                MediaTag.source_type,
+                func.count(MediaTag.id).label("cnt"),
+            )
+            .filter(MediaTag.source_type.in_(["manual_add", "ai_model"]))
+            .group_by(MediaTag.tag_name, MediaTag.category, MediaTag.source_type)
+            .all()
+        )
+        m_list: list[tuple[str, str, int]] = []
+        a_list: list[tuple[str, str, int]] = []
+        for tn, cat, src, cnt in rows:
+            if src == "manual_add":
+                m_list.append((tn, cat, int(cnt)))
+            elif src == "ai_model":
+                a_list.append((tn, cat, int(cnt)))
+        m_list.sort(key=lambda x: -x[2])
+        a_list.sort(key=lambda x: -x[2])
+        with _TAG_CACHE_LOCK:
+            _MANUAL_TAG_CACHE = m_list
+            _AI_TAG_CACHE = a_list
+            _TAG_CACHE_TS = time.monotonic()
+        logger.info("Refreshed tag frequency cache: %d manual, %d AI tags.", len(m_list), len(a_list))
+    except Exception as exc:
+        logger.warning("Tag frequency cache refresh failed: %s", exc)
+    finally:
+        db.close()
+        with _TAG_CACHE_LOCK:
+            _TAG_CACHE_REFRESHING = False
+
+
+def _get_cached_tag_freqs() -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
+    """Return cached (manual_tags, ai_tags) in O(1) without blocking; triggers background refresh every 5 min."""
+    global _TAG_CACHE_REFRESHING
+    now = time.monotonic()
+    with _TAG_CACHE_LOCK:
+        stale = (_TAG_CACHE_TS == 0.0) or ((now - _TAG_CACHE_TS) >= 300.0)
+        if stale and not _TAG_CACHE_REFRESHING:
+            _TAG_CACHE_REFRESHING = True
+            threading.Thread(target=_refresh_tag_freq_bg, daemon=True, name="amt-tag-freq-cache").start()
+        return _MANUAL_TAG_CACHE, _AI_TAG_CACHE
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 BUILTIN_FULL_GZ = DATA_DIR / "danbooru_zh_builtin.csv.gz"
@@ -239,18 +298,8 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
                     return True
         return False
 
-    # ---------------- TIER 1: User-created tags (HIGHEST PRIORITY!) ----------------
-    manual_rows = (
-        db.query(
-            MediaTag.tag_name,
-            MediaTag.category,
-            func.count(func.distinct(MediaTag.content_hash)).label("cnt"),
-        )
-        .filter(MediaTag.source_type == "manual_add")
-        .group_by(MediaTag.tag_name, MediaTag.category)
-        .order_by(func.count(func.distinct(MediaTag.content_hash)).desc())
-        .all()
-    )
+    # ---------------- TIER 1: User-created tags (HIGHEST PRIORITY, zero full-table scan!) ----------------
+    manual_rows, ai_cache_rows = _get_cached_tag_freqs()
     custom_aliases = db.query(TagAlias).filter(TagAlias.is_custom == True).all()
     custom_zh_map = {a.tag_en: a.alias_zh for a in custom_aliases}
     custom_oc_rows = db.query(CustomConceptModel).all()
@@ -293,37 +342,25 @@ def autocomplete_tags(db: Session, q: str, limit: int = 25, mode: str = "search"
             }
         )
 
-    # ---------------- TIER 2: Model-provided tags (Library AI tags + Downloaded Model Vocab) ----------------
-    if len(results) < limit:
-        q_ai = db.query(
-            MediaTag.tag_name,
-            MediaTag.category,
-            func.count(MediaTag.id).label("cnt"),
-        ).filter(MediaTag.source_type == "ai_model")
-        if term:
-            q_ai = q_ai.filter(or_(MediaTag.tag_name.in_(list(cand_en)), MediaTag.tag_name.ilike(f"%{low}%")))
-        ai_rows = (
-            q_ai.group_by(MediaTag.tag_name, MediaTag.category)
-            .order_by(func.count(MediaTag.id).desc())
-            .limit(limit * 2)
-            .all()
-        )
-        zh_lookup = get_zh_map(db, [r[0] for r in ai_rows])
-        for tn, cat, cnt in ai_rows:
+    # ---------------- TIER 2: Model-provided tags (In-memory frequency cache -> instant <2ms!) ----------------
+    if len(results) < limit and ai_cache_rows:
+        for tn, cat, cnt in ai_cache_rows:
             if len(results) >= limit:
                 break
             if tn in seen:
                 continue
-            seen.add(tn)
-            results.append(
-                {
-                    "tag_en": tn,
-                    "alias_zh": zh_lookup.get(tn),
-                    "category": cat,
-                    "count": int(cnt),
-                    "source": "model_vocab",
-                }
-            )
+            zh = custom_zh_map.get(tn) or (_BUILTIN_MAP[tn][0] if tn in _BUILTIN_MAP else None)
+            if _matches(tn, zh):
+                seen.add(tn)
+                results.append(
+                    {
+                        "tag_en": tn,
+                        "alias_zh": zh,
+                        "category": cat,
+                        "count": int(cnt),
+                        "source": "model_vocab",
+                    }
+                )
 
     # 2b. Full vocabulary of downloaded ONNX tagger models (WD14 / Camie v2 / PixAI v0.9)
     if term and len(results) < limit:

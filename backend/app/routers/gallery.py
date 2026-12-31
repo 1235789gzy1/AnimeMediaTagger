@@ -106,6 +106,98 @@ def build_media_dto(
     )
 
 
+def build_media_dtos_batch(
+    db: Session,
+    rows: list[tuple[FileLocation, MediaContent, Volume]],
+    protected_roots: list[str],
+    include_tags: bool = True,
+) -> list[MediaItemDTO]:
+    """
+    Batch-load all MediaTags and Chinese aliases for an entire gallery page in 2 SQL queries
+    instead of 2*N (400 SQL queries for 200 items/page!).
+    """
+    if not rows:
+        return []
+
+    tags_by_hash: dict[str, list[MediaTag]] = {}
+    all_tag_names: set[str] = set()
+    if include_tags:
+        hashes = list({mc.content_hash for _loc, mc, _vol in rows})
+        raw_tags = db.query(MediaTag).filter(MediaTag.content_hash.in_(hashes)).all()
+        grouped: dict[str, list[MediaTag]] = {}
+        for t in raw_tags:
+            grouped.setdefault(t.content_hash, []).append(t)
+
+        for h, tlist in grouped.items():
+            blocked = {t.tag_name for t in tlist if t.source_type == "manual_remove"}
+            best: dict[str, MediaTag] = {}
+            for t in tlist:
+                if t.source_type == "manual_remove" or t.tag_name in blocked:
+                    continue
+                prev = best.get(t.tag_name)
+                if prev is None:
+                    best[t.tag_name] = t
+                elif t.source_type == "manual_add" and prev.source_type != "manual_add":
+                    best[t.tag_name] = t
+                elif t.source_type == prev.source_type and t.confidence > prev.confidence:
+                    best[t.tag_name] = t
+            ordered = sorted(
+                best.values(),
+                key=lambda x: (0 if x.source_type == "manual_add" else 1, 0 if x.category == "character" else 1, -x.confidence),
+            )
+            tags_by_hash[h] = ordered
+            for t in ordered:
+                all_tag_names.add(t.tag_name)
+
+    zh_map = get_zh_map(db, list(all_tag_names)) if all_tag_names else {}
+
+    out: list[MediaItemDTO] = []
+    for loc, mc, vol in rows:
+        ordered_tags = tags_by_hash.get(mc.content_hash, [])
+        tags_dto = [
+            TagDTO(
+                tag_name=t.tag_name,
+                alias_zh=zh_map.get(t.tag_name),
+                category=t.category,
+                confidence=t.confidence,
+                source_type=t.source_type,
+                model_id=t.model_id,
+            )
+            for t in ordered_tags
+        ]
+        out.append(
+            MediaItemDTO(
+                location_id=loc.id,
+                content_hash=mc.content_hash,
+                file_path=loc.file_path,
+                dir_path=loc.dir_path,
+                filename=loc.filename,
+                ext=loc.ext,
+                file_size=loc.file_size,
+                width=mc.width,
+                height=mc.height,
+                media_type=mc.media_type,
+                duration_sec=mc.duration_sec,
+                rating=mc.rating,
+                nsfw_score=mc.nsfw_score,
+                ai_source=mc.ai_source,
+                ai_score=mc.ai_score,
+                status=mc.status,
+                volume_name=vol.name,
+                volume_online=vol.is_online,
+                is_protected=is_path_protected(loc.file_path, protected_roots),
+                mtime=loc.mtime,
+                ctime=loc.ctime,
+                thumb_url=f"/api/gallery/thumb/{mc.content_hash}",
+                raw_url=f"/api/gallery/raw/{loc.id}",
+                ocr_text=mc.ocr_text or "",
+                tags=tags_dto,
+                similarity=None,
+            )
+        )
+    return out
+
+
 def _tag_exists_clause(tag_names: list[str]):
     return exists().where(
         and_(
@@ -317,7 +409,7 @@ def search_gallery(
 
     rows = query.offset((page - 1) * page_size).limit(page_size).all()
     protected_roots = get_protected_roots(db)
-    items = [build_media_dto(db, loc, mc, vol, protected_roots, include_tags=True) for loc, mc, vol in rows]
+    items = build_media_dtos_batch(db, rows, protected_roots, include_tags=True)
     return GallerySearchResponse(total=total, page=page, page_size=page_size, items=items)
 
 
